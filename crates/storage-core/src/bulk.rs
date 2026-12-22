@@ -24,7 +24,7 @@ pub enum Kind {
 }
 
 /// One folder entry. Never follows symlinks: a link is reported as a link.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub name: String,
     pub kind: Kind,
@@ -53,7 +53,7 @@ const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
 // These three are the "extended common" attributes, which are asked for in the fork group's place.
 const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
 const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
-const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x0000_0020;
+const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x0000_0020;
 /// The file shares blocks with a clone of it.
 const EF_MAY_SHARE_BLOCKS: u64 = 1;
 const VREG: u32 = 1;
@@ -87,10 +87,28 @@ pub fn list_counting(dir: &Path, follow: bool) -> io::Result<(Vec<Item>, usize)>
 /// because a snapshot of the volume holds them too. Blocks shared with a clone, or with a hard link
 /// somewhere else, aren't counted: no snapshot's end frees those. 0 where the file system can't say.
 pub fn pinned(path: &Path) -> u64 {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return 0 };
     let links = Mutex::new(HashMap::new());
-    let found = list_bulk(dir, true, true).ok().and_then(|(items, _)| items.into_iter().find(|i| *i.name == *name));
-    found.map_or(0, |i| pinned_item(path, &i, &links))
+    describe(path).map_or(0, |i| pinned_item(path, &i, &links))
+}
+
+/// What [`list_bulk`] says about `path`, without listing the folder it's in: macOS won't list the
+/// Trash without Full Disk Access.
+fn describe(path: &Path) -> Option<Item> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut want = wanted(true);
+    want.commonattr &= !ATTR_CMN_ERROR; // it's the call that fails here
+    let options = libc::FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED;
+    let mut buf = [0u64; 256]; // room for the longest name
+    // SAFETY: `c` is a valid NUL-terminated path, `want` outlives the call and the size is the buffer's.
+    let ok = unsafe {
+        libc::getattrlist(c.as_ptr(), (&raw mut want).cast(), buf.as_mut_ptr().cast(), size_of_val(&buf), options)
+    };
+    if ok != 0 {
+        return None;
+    }
+    // SAFETY: reinterpreting initialised u64s as bytes is always valid.
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
+    parse(bytes.get(..read_u32(bytes, 0)? as usize)?)
 }
 
 fn pinned_item(path: &Path, item: &Item, links: &Mutex<HashMap<u64, u32>>) -> u64 {
@@ -128,23 +146,8 @@ fn list_bulk(dir: &Path, follow: bool, shared: bool) -> io::Result<(Vec<Item>, u
         return Err(io::Error::last_os_error());
     }
     let fd = Fd(fd);
-    // SAFETY: attrlist is plain data; all-zero is a valid value.
-    let mut want: libc::attrlist = unsafe { std::mem::zeroed() };
-    want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    want.commonattr = ATTR_CMN_RETURNED_ATTRS
-        | ATTR_CMN_NAME
-        | ATTR_CMN_DEVID
-        | ATTR_CMN_OBJTYPE
-        | ATTR_CMN_MODTIME
-        | ATTR_CMN_OWNERID
-        | ATTR_CMN_FILEID
-        | ATTR_CMN_ERROR;
-    want.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
-    let mut options = 0;
-    if shared {
-        want.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS;
-        options = FSOPT_ATTR_CMN_EXTENDED;
-    }
+    let mut want = wanted(shared);
+    let options = if shared { u64::from(FSOPT_ATTR_CMN_EXTENDED) } else { 0 };
 
     BUF.with_borrow_mut(|buf| {
         buf.resize(BUF_SIZE / 8, 0);
@@ -187,6 +190,26 @@ fn list_bulk(dir: &Path, follow: bool, shared: bool) -> io::Result<(Vec<Item>, u
             }
         }
     })
+}
+
+/// The attributes [`parse`] reads. `shared` adds the ones that tell what a snapshot holds.
+fn wanted(shared: bool) -> libc::attrlist {
+    // SAFETY: attrlist is plain data; all-zero is a valid value.
+    let mut want: libc::attrlist = unsafe { std::mem::zeroed() };
+    want.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+    want.commonattr = ATTR_CMN_RETURNED_ATTRS
+        | ATTR_CMN_NAME
+        | ATTR_CMN_DEVID
+        | ATTR_CMN_OBJTYPE
+        | ATTR_CMN_MODTIME
+        | ATTR_CMN_OWNERID
+        | ATTR_CMN_FILEID
+        | ATTR_CMN_ERROR;
+    want.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
+    if shared {
+        want.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS;
+    }
+    want
 }
 
 fn read_u32(b: &[u8], at: usize) -> Option<u32> {
@@ -316,6 +339,7 @@ fn list_stat(dir: &Path) -> io::Result<(Vec<Item>, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// The bulk call has to agree with `lstat` on everything the scan uses.
     #[test]
@@ -377,6 +401,18 @@ mod tests {
             let p = plain.iter_mut().find(|p| p.name == i.name).unwrap();
             assert_eq!((i.kind, i.ino, i.nlink, i.size, i.mtime), (p.kind, p.ino, p.nlink, p.size, p.mtime));
         }
+        // Asked one by one the answers are the same, and the folder they're in needn't be readable.
+        let long = dir.join("n".repeat(255));
+        fs::write(&long, b"x").unwrap();
+        std::os::unix::fs::symlink("a.bin", dir.join("to-a")).unwrap();
+        let (with, _) = list_bulk(&dir, false, true).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(list_bulk(&dir, false, true).is_err());
+        assert_eq!(with.len(), 4);
+        for i in &with {
+            assert_eq!(describe(&dir.join(&i.name)).as_ref(), Some(i));
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(pinned(&dir), 0);
         assert_eq!(pinned(&dir.join("a.bin")), 0);
         assert_eq!(pinned(&dir.join("missing")), 0);

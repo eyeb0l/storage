@@ -243,6 +243,9 @@ struct Ctx {
     in_bundle: bool,
     /// Project patterns (node_modules, target, …) may match here.
     pat_ok: bool,
+    /// This folder itself may be a virtual environment. Only a hidden one on a drive (`.venv`) may be
+    /// without `pat_ok`: what hidden folders there contain isn't a project's.
+    venv_ok: bool,
     /// Key of the enclosing worktree entry.
     wt: Option<Arc<str>>,
     depth: u32,
@@ -536,6 +539,7 @@ impl Scanner {
             claimed: false,
             in_bundle: false,
             pat_ok: drive,
+            venv_ok: drive,
             wt: None,
             depth: if home { 0 } else { 1 },
             tree_depth: 0,
@@ -658,7 +662,7 @@ impl Scanner {
         {
             hit = Some(Hit { gitdir: Some(gitdir), ..Hit::new("worktrees") });
             ctx.cat = Some(Cat::Worktrees);
-            ctx.pat_ok = true;
+            (ctx.pat_ok, ctx.venv_ok) = (true, true);
             ctx.wt = Some(Arc::from(rules::key("worktrees", rel)));
             own_wt = true;
         }
@@ -671,7 +675,7 @@ impl Scanner {
         if ctx.depth > 0 && matches!(ctx.cat, None | Some(Cat::Other)) && !ctx.in_bundle && is_project {
             ctx.cat = Some(Cat::Code);
         }
-        if hit.is_none() && !ctx.claimed && ctx.pat_ok && !ctx.in_bundle && names.contains("pyvenv.cfg") {
+        if hit.is_none() && !ctx.claimed && ctx.venv_ok && !ctx.in_bundle && names.contains("pyvenv.cfg") {
             hit = Some(Hit { idle_days: self.idle(ctx.activity), ..Hit::new("venv").label(rel) });
             if ctx.cat != Some(Cat::Worktrees) {
                 ctx.cat = Some(Cat::Deps);
@@ -717,11 +721,14 @@ impl Scanner {
                         } else {
                             !(cname.starts_with('.') || cname == "Library" || cname == "Applications")
                         };
+                        // The top of a drive is like that of a home folder, where `.name` is a tool's.
+                        let hidden = self.drive.is_some() && ctx.depth > 0 && cname.starts_with('.');
                         let kid = Ctx {
                             cat: ccat,
                             claimed: claim_kids,
                             in_bundle: bundle,
                             pat_ok,
+                            venv_ok: pat_ok || (hidden && ctx.pat_ok && self.moved_from(&crel).is_none()),
                             wt: ctx.wt.clone(),
                             depth: ctx.depth + 1,
                             tree_depth: ctx.tree_depth + 1,
@@ -862,6 +869,7 @@ impl Scanner {
             claimed: false,
             in_bundle: false,
             pat_ok: false,
+            venv_ok: false,
             wt: None,
             depth: 1,
             tree_depth: 1,

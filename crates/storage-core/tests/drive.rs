@@ -124,6 +124,8 @@ fn scan_and_clear(fs_type: &str) {
     d.file("Projects/rs/Cargo.toml", 9);
     d.big("Projects/rs/target/debug/app");
     d.big("Projects/rs/src/data.rs");
+    d.file("Projects/py/.venv/pyvenv.cfg", 9);
+    d.big("Projects/py/.venv/lib/site.py");
     d.big(".pnpm-store/v3/files/00/aa");
     d.big("old mac/Users/me/.npm/_cacache/blob");
     d.big("hf/hub/models--org--name/blobs/aa");
@@ -138,12 +140,13 @@ fn scan_and_clear(fs_type: &str) {
     assert!(r.tree.children.iter().any(|n| n.name == "Installers" && n.path.is_none()));
     assert_eq!(d.entry(&r, "node_modules", "Projects/web/node_modules").cat, Cat::Deps);
     assert!(r.cats[&Cat::Code] >= 1_200_000, "a project's own files");
+    d.entry(&r, "venv", "Projects/py/.venv");
     d.entry(&r, "pnpm", ".pnpm-store");
     d.entry(&r, "npm", "old mac/Users/me/.npm/_cacache");
     d.entry(&r, "mlmodels", "hf/hub/models--org--name");
     d.entry(&r, "xcode_dd", "Build/DerivedData");
     assert!(r.entries.iter().all(|e| !e.path.contains("Photos") && !e.path.contains("/src")));
-    assert_eq!(r.entries.len(), 7);
+    assert_eq!(r.entries.len(), 8);
 
     // Rebuildable: deleted. Yours to decide: to the drive's own Trash, which can then be emptied.
     assert_eq!(d.clean(d.entry(&r, "build", "Projects/rs/target")), Ok(clean::Method::Delete), "{fs_type}");
@@ -315,6 +318,9 @@ fn what_is_not_ours_to_clear_on_a_drive() {
     d.file("usr/lib/package.json", 2);
     d.big("usr/lib/node_modules/npm/index.js");
     d.big("project/.yarn/cache/dep.zip");
+    // A tool installed in a copied home folder, in an environment of its own.
+    d.file("old mac/Users/me/.local/pipx/venvs/black/pyvenv.cfg", 9);
+    d.big("old mac/Users/me/.local/pipx/venvs/black/lib/site.py");
     // What an app ships is part of it, whatever its folders are called.
     let app = "Tool.app/Contents/Resources";
     d.big(&format!("{app}/DerivedData/ModuleCache.noindex/x.pcm"));
