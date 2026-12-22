@@ -15,7 +15,7 @@ The Rust toolchain lives in `~/.cargo/bin`; add it to `PATH` if `cargo` isn't fo
 - `python3 scripts/test-drive-ui.py [--fs ExFAT]`: the same kind of harness for external drives, with a disk image as the drive, which is unplugged part of the way through. `--visual-state mac|access|drive|explore|result --snapshot <file.png>` captures the window in that state.
 - `cargo clippy --workspace --all-targets` and `cargo fmt --all` (120 columns, see `rustfmt.toml`)
 - CI (`.github/workflows/ci.yml`, macOS runner) runs `cargo fmt --all --check`, clippy with warnings denied, the `storage-core` tests and `node --check` on the UI and harness scripts; `main` requires it to pass
-- `npx @tauri-apps/cli@2 build --bundles app`: release `.app` in `target/release/bundle/macos/` (or `cargo install tauri-cli` and `cargo tauri build`)
+- `npx @tauri-apps/cli@2 build --bundles app`: release `.app` in `target/release/bundle/macos/` (or `cargo install tauri-cli` and `cargo tauri build`). For a copy that will be installed, put `APPLE_SIGNING_IDENTITY="Developer ID Application"` in front: an ad-hoc signed build loses Full Disk Access with every rebuild. The partial name is enough for `codesign`; never commit a full one, which names a person
 
 ## Architecture
 

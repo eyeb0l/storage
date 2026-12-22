@@ -115,6 +115,10 @@ cargo run -p storage-app                      # run a debug build
 npx @tauri-apps/cli@2 build --bundles app     # or build Storage.app into target/release/bundle/macos/
 ```
 
+macOS ties Full Disk Access to an app's signature, so an unsigned build loses it every time it's rebuilt. If you have
+a Developer ID certificate, put `APPLE_SIGNING_IDENTITY="Developer ID Application"` before the build command and
+access carries over from one build to the next.
+
 On first launch Storage explains how to grant it Full Disk Access: it opens System Settings with a small panel
 beside it, and dragging Storage from the panel into the list adds it. From macOS 27.3 apps can only open
 System Settings at the Full Disk Access row and the list no longer takes a drop, so the panel gives the steps
