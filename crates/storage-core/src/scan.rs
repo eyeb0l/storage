@@ -605,6 +605,18 @@ impl Scanner {
         fs::symlink_metadata(path).is_ok_and(|m| m.uid() == self.uid)
     }
 
+    /// Whether nothing in the folder `dir` has changed after `cutoff`, nor the folder itself. Stops at
+    /// the first thing that has, or when the scan is stopped. What can't be read could have changed at
+    /// any time.
+    fn untouched_since(&self, dir: &Path, cutoff: i64) -> bool {
+        if self.cancelled() || sys::mtime(dir) > cutoff {
+            return false;
+        }
+        let Ok((items, 0)) = bulk::list_counting(dir, false) else { return false };
+        items.iter().all(|i| i.mtime <= cutoff)
+            && items.iter().filter(|i| i.kind == Kind::Dir).all(|i| self.untouched_since(&dir.join(&i.name), cutoff))
+    }
+
     // ---- walking -----------------------------------------------------------------------
 
     /// `ident` is the folder's device and inode as its parent listed it.
@@ -659,7 +671,7 @@ impl Scanner {
         if ctx.depth > 0 && matches!(ctx.cat, None | Some(Cat::Other)) && !ctx.in_bundle && is_project {
             ctx.cat = Some(Cat::Code);
         }
-        if hit.is_none() && !ctx.claimed && ctx.pat_ok && names.contains("pyvenv.cfg") {
+        if hit.is_none() && !ctx.claimed && ctx.pat_ok && !ctx.in_bundle && names.contains("pyvenv.cfg") {
             hit = Some(Hit { idle_days: self.idle(ctx.activity), ..Hit::new("venv").label(rel) });
             if ctx.cat != Some(Cat::Worktrees) {
                 ctx.cat = Some(Cat::Deps);
@@ -689,7 +701,10 @@ impl Scanner {
                         // Nothing inside an app bundle or a repository's own storage is offered.
                         let bundle = ctx.in_bundle || rules::is_bundle(cname) || rules::is_vcs(cname);
                         // On a drive that keeps owners, what another Mac's user left there isn't ours to clear.
-                        let chit = if claim_kids || (self.drive.is_some() && item.uid != self.uid) {
+                        // And caches are known by name there, which says nothing inside a bundle.
+                        let not_ours = self.drive.is_some()
+                            && (item.uid != self.uid || (ctx.in_bundle && self.moved_from(&crel).is_none()));
+                        let chit = if claim_kids || not_ours {
                             None
                         } else {
                             self.match_dir(&crel, rel, cname, &names, ctx.pat_ok && !bundle, activity)
@@ -1044,7 +1059,7 @@ impl Scanner {
             }
             // One still in use isn't an entry, and mustn't claim what is in it: a project unpacked
             // there last week has dependencies and build output like any other.
-            "downloads" => untouched_since(&full, self.now - OLD_DOWNLOAD).then(|| Hit {
+            "downloads" => self.untouched_since(&full, self.now - OLD_DOWNLOAD).then(|| Hit {
                 min_age: OLD_DOWNLOAD,
                 min_size: DOWNLOAD_MIN,
                 ..hit.label(name)
@@ -1438,17 +1453,6 @@ fn moved_folders(home: &Path, mount: &Path) -> Vec<(String, String)> {
     moved
 }
 
-/// Whether nothing in the folder `dir` has changed after `cutoff`, nor the folder itself. Stops at
-/// the first thing that has. What can't be read could have changed at any time.
-fn untouched_since(dir: &Path, cutoff: i64) -> bool {
-    if sys::mtime(dir) > cutoff {
-        return false;
-    }
-    let Ok((items, 0)) = bulk::list_counting(dir, false) else { return false };
-    items.iter().all(|i| i.mtime <= cutoff)
-        && items.iter().filter(|i| i.kind == Kind::Dir).all(|i| untouched_since(&dir.join(&i.name), cutoff))
-}
-
 /// The packages an `npx` folder was made to run, from the manifest npx writes in it.
 fn npx_package(dir: &Path) -> Option<String> {
     let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()?;
@@ -1613,6 +1617,17 @@ fn parse_iso_date(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_a_scan_stops_the_look_through_downloads() {
+        let home = std::env::temp_dir().join(format!("storage-untouched-{}", std::process::id()));
+        fs::create_dir_all(home.join("Downloads/old/deep")).unwrap();
+        let scanner = Scanner::new(&home).unwrap().home_only();
+        assert!(scanner.untouched_since(&home.join("Downloads/old"), i64::MAX));
+        scanner.cancel();
+        assert!(!scanner.untouched_since(&home.join("Downloads/old"), i64::MAX));
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn du_totals_skip_only_what_icloud_keeps_in_the_cloud() {

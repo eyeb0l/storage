@@ -110,11 +110,13 @@ pub struct Pinned {
 
 impl Pinned {
     /// `bytes` were just deleted, `disk` is the system's reading since, and `snapshots` the volume's.
-    /// `earlier` is what was still standing in for an earlier cleanup.
+    /// `earlier` is what was standing in for an earlier cleanup, of which only what is still
+    /// uncounted in this reading is carried on.
     pub fn new(bytes: u64, disk: &Disk, snapshots: &[String], earlier: Option<&Pinned>) -> Option<Pinned> {
-        let left = earlier.map_or(0, Pinned::uncounted);
+        let earlier = earlier.cloned().and_then(|mut e| e.update(disk, snapshots).then_some(e));
+        let left = earlier.as_ref().map_or(0, Pinned::uncounted);
         // One end for the two of them: that of whichever is more.
-        let snapshot = match earlier {
+        let snapshot = match &earlier {
             Some(earlier) if left >= bytes => &earlier.snapshot,
             _ => snapshots.last()?,
         };
@@ -729,6 +731,14 @@ mod tests {
         assert_eq!(q.applied(read(13, 20)).held, 23 * gb);
         let none = Pinned::new(0, &read(13, 20), &snaps, Some(&p)).unwrap();
         assert_eq!(none.applied(read(13, 20)), p.applied(read(13, 20)), "one that deleted nothing changes nothing");
+        // What macOS noticed of the first while the second ran isn't carried over.
+        let first = Pinned::new(4 * gb, &read(10, 20), &snaps, None).unwrap();
+        let r = Pinned::new(2 * gb, &read(10, 23), &snaps, Some(&first)).unwrap();
+        assert_eq!(r.applied(read(10, 23)).held, 26 * gb);
+        assert_eq!(Pinned::new(0, &read(10, 24), &snaps, Some(&first)), None);
+        // Nor is what the snapshot that has since gone was holding.
+        let later = ["com.apple.c".to_owned()];
+        assert_eq!(Pinned::new(2 * gb, &read(13, 20), &later, Some(&p)).unwrap().applied(read(13, 20)).held, 22 * gb);
         assert!(!p.clone().update(&read(13, 30), &snaps), "all of it noticed");
         assert!(!p.update(&read(13, 20), &["com.apple.c".into()]), "the snapshot that held it is gone");
 

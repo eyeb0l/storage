@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 use storage_core::{Cat, Entry, Report, Scanner, Volume, clean, volumes};
 
 /// A mounted disk image, and an empty home folder beside it.
@@ -16,13 +18,14 @@ struct Drive {
 
 impl Drive {
     fn new(tag: &str, fs_type: &str) -> Self {
+        // Tests run in parallel and macOS clocks only resolve microseconds, so add a counter.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("storage-drive-{tag}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("storage-drive-{tag}-{}-{n}-{nanos}", std::process::id()));
         fs::create_dir_all(dir.join("home")).unwrap();
         let dir = fs::canonicalize(dir).unwrap();
-        run(Command::new("hdiutil")
-            .args(["create", "-size", "64m", "-volname", "SSD", "-fs", fs_type])
-            .arg(dir.join("a")));
+        create(&dir.join("a"), fs_type);
         let mut drive = Drive { root: dir.join("mnt/SSD"), dir, device: String::new() };
         drive.attach("a.dmg");
         drive
@@ -97,6 +100,23 @@ fn run(cmd: &mut Command) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
+/// Makes a disk image. Now and then that fails as "Resource busy" on CI's runners, so it's asked again.
+fn create(image: &Path, fs_type: &str) {
+    let mut cmd = Command::new("hdiutil");
+    cmd.args(["create", "-ov", "-size", "64m", "-volname", "SSD", "-fs", fs_type]).arg(image);
+    for _ in 0..5 {
+        let out = cmd.output().unwrap();
+        if out.status.success() {
+            return;
+        }
+        if !String::from_utf8_lossy(&out.stderr).contains("Resource busy") {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    run(&mut cmd);
+}
+
 fn scan_and_clear(fs_type: &str) {
     let d = Drive::new("clear", fs_type);
     d.file("Projects/web/package.json", 2);
@@ -168,9 +188,7 @@ fn a_drive_that_was_unplugged_or_swapped_is_left_alone() {
     assert!(scanner.problem().unwrap().contains("isn't connected"));
 
     // Another drive with the same name, and the same folders on it, at the same place.
-    run(Command::new("hdiutil")
-        .args(["create", "-size", "64m", "-volname", "SSD", "-fs", "APFS"])
-        .arg(d.dir.join("b")));
+    create(&d.dir.join("b"), "APFS");
     d.attach("b.dmg");
     d.file("app/package.json", 2);
     d.big("app/node_modules/pkg/index.js");
@@ -297,6 +315,14 @@ fn what_is_not_ours_to_clear_on_a_drive() {
     d.file("usr/lib/package.json", 2);
     d.big("usr/lib/node_modules/npm/index.js");
     d.big("project/.yarn/cache/dep.zip");
+    // What an app ships is part of it, whatever its folders are called.
+    let app = "Tool.app/Contents/Resources";
+    d.big(&format!("{app}/DerivedData/ModuleCache.noindex/x.pcm"));
+    d.big(&format!("{app}/.pnpm-store/v3/files/00/aa"));
+    d.big(&format!("{app}/.npm/_cacache/blob"));
+    d.big(&format!("{app}/hub/models--org--name/blobs/aa"));
+    d.file(&format!("{app}/python/pyvenv.cfg"), 9);
+    d.big(&format!("{app}/python/lib/site.py"));
     let r = d.scan();
     let docker = d.entry(&r, "docker", "DockerDesktop/Docker.raw");
     assert!(docker.hold.is_some());

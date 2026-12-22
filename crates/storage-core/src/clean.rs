@@ -532,7 +532,7 @@ pub fn clean_noting(
         }
         Method::Gone => {}
         Method::Delete => {
-            if !exists(&e.abs) {
+            if gone(&e.abs) {
                 return Ok(Method::Gone);
             }
             let root = guard_entry(home, e, &e.abs)?;
@@ -540,7 +540,7 @@ pub fn clean_noting(
             remove::remove_under(&root, &e.abs, e.ident).map_err(fail)?;
         }
         Method::Trash => {
-            if !exists(&e.abs) {
+            if gone(&e.abs) {
                 return Ok(Method::Gone);
             }
             let root = guard_entry(home, e, &e.abs)?;
@@ -646,6 +646,12 @@ fn empty_trashed(root: &Path, trash: &Path, items: &[Trashed]) -> Result<(), Str
 
 fn exists(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
+}
+
+/// Certainly not there. A path that can't be looked at (its folder is closed to us now, say) isn't gone.
+fn gone(p: &Path) -> bool {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    fs::symlink_metadata(p).is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
 }
 
 pub fn move_to_trash(p: &Path) -> Result<(), String> {

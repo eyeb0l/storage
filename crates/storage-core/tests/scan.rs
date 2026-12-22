@@ -1181,6 +1181,34 @@ fn what_is_already_gone_is_not_reported_as_cleared() {
     }
 }
 
+/// Nor has something gone because it can't be seen any more.
+#[test]
+fn what_cannot_be_reached_is_not_reported_as_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = fixture();
+    let r = scan(&h.0);
+    let lock = |dir: &str, mode| fs::set_permissions(h.0.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+    for (rec, dir, name) in [("build", "Developer/rs", "target"), ("appcaches", "Library/Caches", "SomeApp")] {
+        lock(dir, 0o000);
+        let result = clean::clean_with(&h.0, entry(&r, rec, &format!("{dir}/{name}")), &trash_in(&h.0));
+        lock(dir, 0o755);
+        assert!(result.as_ref().is_err_and(|e| e.contains("Permission denied")), "{name}: {result:?}");
+        assert!(h.0.join(dir).join(name).exists());
+    }
+}
+
+/// What an app ships is part of it, whatever its folders are called.
+#[test]
+fn nothing_inside_an_app_is_offered() {
+    let h = TempHome::new("bundle");
+    h.file("Developer/Tool.app/Contents/Resources/python/pyvenv.cfg", b"home = /usr/bin");
+    h.big("Developer/Tool.app/Contents/Resources/python/lib/site.py");
+    h.file("Developer/Tool.app/Contents/Resources/web/package.json", b"{}");
+    h.big("Developer/Tool.app/Contents/Resources/web/node_modules/a/index.js");
+    let r = scan(&h.0);
+    assert!(r.entries.is_empty(), "{:?}", r.entries.iter().map(|e| &e.path).collect::<Vec<_>>());
+}
+
 /// A repository on an unplugged drive isn't a repository that has been deleted.
 #[test]
 fn a_worktree_whose_repository_is_on_an_absent_drive_says_so() {
