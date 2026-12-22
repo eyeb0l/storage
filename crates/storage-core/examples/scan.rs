@@ -1,18 +1,27 @@
-//! Scan the home folder from the terminal: `cargo run --release -p storage-core --example scan [-- --json]`.
-//! Read-only; nothing is deleted.
+//! Scan the Mac from the terminal: `cargo run --release -p storage-core --example scan [-- --json]`,
+//! or an external drive with `-- --drive /Volumes/<name>`. Read-only; nothing is deleted.
 
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
-use storage_core::{Scanner, sys};
+use storage_core::{Scanner, sys, volumes};
 
 fn gb(n: u64) -> String {
     format!("{:.1} GB", n as f64 / 1e9)
 }
 
 fn main() {
-    let json = std::env::args().any(|a| a == "--json");
-    let scanner = Arc::new(Scanner::new(sys::home()).expect("can't read home folder"));
+    let args: Vec<String> = std::env::args().collect();
+    let json = args.iter().any(|a| a == "--json");
+    let drive = args.iter().position(|a| a == "--drive").map(|i| args.get(i + 1).expect("--drive needs a path"));
+    let scanner = match drive {
+        Some(path) => {
+            let path = std::fs::canonicalize(path).expect("no such folder");
+            Scanner::drive(sys::home(), volumes::at(&path).expect("no drive is mounted there"))
+        }
+        None => Scanner::new(sys::home()),
+    };
+    let scanner = Arc::new(scanner.expect("can't read home folder"));
     let s = scanner.clone();
     let worker = std::thread::spawn(move || s.run());
     while !worker.is_finished() {
@@ -23,11 +32,23 @@ fn main() {
     }
     let report = worker.join().expect("scan panicked");
     eprintln!("\r\x1b[K");
+    if let Some(problem) = scanner.problem() {
+        eprintln!("{problem}");
+        std::process::exit(1);
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return;
     }
-    println!("Home folder: {} in {} files ({} s)", gb(report.scanned), report.files, report.seconds);
+    let d = report.disk;
+    println!("{}: {} in {} files ({} s)", report.tree.name, gb(report.scanned), report.files, report.seconds);
+    println!(
+        "{} of {} used, {} available, {} of that purgeable",
+        gb(d.used()),
+        gb(d.total),
+        gb(d.free + d.held),
+        gb(d.held)
+    );
     for (cat, bytes) in &report.cats {
         println!("  {:<12} {:>10}", format!("{cat:?}"), gb(*bytes));
     }

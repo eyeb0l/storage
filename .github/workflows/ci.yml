@@ -42,3 +42,4 @@ jobs:
           node --check ui/app.js
           node --check ui/docker.js
           node --check scripts/docker-ui-test.js
+          node --check scripts/drive-ui-test.js

@@ -121,8 +121,8 @@ pub static RECS: &[Rec] = &[
         "npm",
         Cat::Caches,
         "npm cache",
-        "~/.npm/_cacache",
-        "Package tarballs npm downloaded before. npm fetches them again when a project needs them.",
+        "~/.npm/_cacache, ~/.npm/_npx",
+        "Package tarballs npm downloaded before, and the packages npx installed to run. npm fetches them again when they're needed.",
     ),
     safe(
         "yarn",
@@ -420,7 +420,6 @@ fn map<V: Copy>(pairs: &[(&'static str, V)]) -> HashMap<&'static str, V> {
 pub static FIXED: LazyLock<HashMap<&'static str, &'static str>> = LazyLock::new(|| {
     map(&[
         (".npm/_cacache", "npm"),
-        (".npm/_npx", "npm"),
         ("Library/Caches/Yarn", "yarn"),
         (".yarn/berry/cache", "yarn"),
         ("Library/pnpm/store", "pnpm"),
@@ -494,6 +493,8 @@ pub static CHILDREN_OF: LazyLock<HashMap<&'static str, &'static str>> = LazyLock
     map(&[
         ("Library/Caches", "appcaches"),
         (".cache", "toolcaches"),
+        // One per command, because agents keep MCP servers running from some of them for days.
+        (".npm/_npx", "npm"),
         (".cache/huggingface/hub", "mlmodels"),
         ("Library/Developer/CoreSimulator/Devices", "simulators"),
         ("Library/Android/sdk/system-images", "android"),
@@ -713,6 +714,7 @@ pub const BUNDLE_EXT: &[&str] = &[
     "bundle",
     "framework",
     "sparsebundle",
+    "backupbundle", // Time Machine's, on a disk shared over the network
     // Virtual machines: one disk image inside is not a "large file" to throw away on its own.
     "pvm",
     "vmwarevm",
@@ -859,6 +861,66 @@ pub const SYSTEM_ROOTS: &[(&str, Cat, &str)] = &[
     ("/Users/Shared", Cat::Other, "Shared"),
 ];
 
+/// Whether a program can be running from an entry of this kind, so that it's held back while one is.
+/// Worktrees have their own test, and a log a program writes to can go at any time.
+pub fn can_run(rec: &str) -> bool {
+    !matches!(rec, "worktrees" | "trash" | "logs")
+}
+
+/// Every folder of the home folder the tables above know by its path.
+pub fn home_paths() -> impl Iterator<Item = &'static str> {
+    let tables = FIXED.keys().chain(CHILDREN_OF.keys()).chain(GRANDCHILDREN_OF.keys());
+    tables.copied().chain(SKIP.iter().copied()).chain(CAT_PATHS.keys().copied()).filter(|p| *p != ".Trash")
+}
+
+// ---- external drives -------------------------------------------------------------------------
+
+/// What macOS and Windows keep for themselves at the top of a drive. Closed to users, so not scanned.
+pub const DRIVE_SYSTEM: &[&str] = &[
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".DocumentRevisions-V100",
+    ".TemporaryItems",
+    ".MobileBackups",
+    "System Volume Information",
+    "$RECYCLE.BIN",
+];
+
+/// Folders whose contents belong to an app or a system rather than to a project. A drive can hold a
+/// whole home folder or a macOS installation at any depth, so on one these are left alone anywhere.
+pub fn off_limits(name: &str) -> bool {
+    name.starts_with('.') || matches!(name, "Library" | "Applications")
+}
+
+/// The same for the top level only: the parts of a macOS installation.
+pub const DRIVE_MACOS: &[&str] = &["System", "private", "usr", "opt", "bin", "sbin", "cores"];
+
+/// Rebuildable caches of the home folder that are recognisable from the end of their path, by last
+/// name. Found this way on a drive that holds a copy of a home folder.
+static COPIED: LazyLock<HashMap<&'static str, Vec<(&'static str, &'static str)>>> = LazyLock::new(|| {
+    let mut by_name: HashMap<&str, Vec<_>> = HashMap::new();
+    for (&path, &id) in FIXED.iter() {
+        // `.yarn/cache` in a project is part of the project, and agents' scratch folders are too
+        // small and too plainly named to tell from someone's own.
+        let sure = path.contains('/') && path != ".yarn/cache" && !path.starts_with(".yarn/") && id != "agentcache";
+        if sure && rec(id).tier == Tier::Safe {
+            by_name.entry(path.rsplit('/').next().unwrap_or(path)).or_default().push((path, id));
+        }
+    }
+    by_name
+});
+
+/// The recommendation for a cache folder on a drive that lies where it would in a home folder.
+/// pnpm puts a store on every volume it installs to, at the top.
+pub fn copied(path: &str) -> Option<&'static str> {
+    let name = path.rsplit('/').next()?;
+    if name == ".pnpm-store" {
+        return Some("pnpm");
+    }
+    let known = COPIED.get(name)?.iter();
+    known.copied().find(|(p, _)| path.strip_suffix(p).is_some_and(|rest| rest.ends_with('/'))).map(|(_, id)| id)
+}
+
 pub fn is_bundle(name: &str) -> bool {
     ext(name).is_some_and(|e| BUNDLE_EXT.contains(&e.as_str()))
 }
@@ -942,6 +1004,18 @@ mod tests {
         assert!(!is_regenerable(".wrangler") && !is_regenerable(".terraform"), "they hold state, not just caches");
         assert!(!is_regenerable(".vscode") && !is_regenerable(".idea"), "launch configurations are written by hand");
         assert!(command("docker").unwrap().windows(2).any(|w| w == ["--context", DOCKER_CONTEXT]));
+    }
+
+    #[test]
+    fn caches_in_a_copied_home_folder() {
+        assert_eq!(copied("/Volumes/Old/Users/me/.npm/_cacache"), Some("npm"));
+        assert_eq!(copied("/Volumes/Old/me/Library/Developer/Xcode/DerivedData"), Some("xcode_dd"));
+        assert_eq!(copied("/Volumes/Old/.pnpm-store"), Some("pnpm"));
+        assert_eq!(copied("/Volumes/Old/x.npm/_cacache"), None, "whole names only");
+        assert_eq!(copied("/Volumes/Old/app/.yarn/cache"), None, "a project's own packages, often committed");
+        assert_eq!(copied("/Volumes/Old/me/.m2/repository"), None, "only what is rebuilt");
+        assert_eq!(copied("/Volumes/Old/me/.codex/log"), None);
+        assert!(home_paths().all(|p| p != ".Trash"));
     }
 
     #[test]

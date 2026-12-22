@@ -8,13 +8,19 @@
 //!
 //! Paths are home-relative for the home folder (`Developer/app`) and absolute outside it
 //! (`/Applications/Xcode.app`). The walk also builds a pruned folder [`Node`] tree for the drill-down view.
+//!
+//! An external drive is scanned on its own ([`Scanner::drive`]), with one root and absolute paths.
+//! The project patterns apply anywhere on it, and so do the home folder's rules where a folder was
+//! moved to the drive and linked back, or where the drive holds a copy of a home folder.
 
 use crate::bulk::{self, Item, Kind};
 use crate::git::{self, Worktree};
 use crate::rules::{self, Cat};
 use crate::sys::{self, Disk};
+use crate::volumes::Volume;
 use rayon::prelude::*;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
@@ -38,6 +44,8 @@ const INSTALLER_MIN: u64 = 20_000_000;
 const MAX_UNREADABLE: usize = 200;
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOUD_BUDGET: Duration = Duration::from_secs(60);
+/// Most a command asked during a scan may print. `du` writes a line for every item it can't read.
+const OUTPUT_LIMIT: usize = 16 << 20;
 const DAY: i64 = 86_400;
 /// How long something in Downloads has to sit untouched before it's offered, and how big it has to be.
 const OLD_DOWNLOAD: i64 = 90 * DAY;
@@ -96,6 +104,15 @@ pub struct Entry {
     /// Trash, as scanned.
     #[serde(skip)]
     pub trashed: Option<Vec<Trashed>>,
+    /// The external drive it's on. Cleanup checks that it's still that drive.
+    #[serde(skip)]
+    pub drive: Option<Arc<Volume>>,
+    /// Where it belongs in the home folder, if it was moved to a drive and linked back.
+    #[serde(skip)]
+    pub moved_from: Option<String>,
+    /// When Storage cleared the same path before, from the cleanup log: it has come back since.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<crate::history::Cleared>,
 }
 
 /// Something a cleanup moved to the Trash: where it is now, and its device and inode.
@@ -148,6 +165,9 @@ pub struct Report {
     pub seconds: f64,
     pub home: String,
     pub computer: String,
+    /// The external drive that was scanned; `None` for this Mac.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive: Option<Volume>,
     pub disk: Disk,
     pub scanned: u64,
     pub files: u64,
@@ -162,6 +182,8 @@ pub struct Report {
     pub full_access: bool,
     /// Whether the Trash could be read, and so can be emptied from here.
     pub trash_readable: bool,
+    /// Path of the Trash that what is cleared here goes to, as entries write it.
+    pub trash: String,
     pub tree: Node,
 }
 
@@ -190,6 +212,19 @@ struct Hit {
     spare: Option<&'static str>,
 }
 
+impl Entry {
+    /// The name of one of `programs` that runs from it, by its real path or by the one in the home
+    /// folder that leads to it.
+    pub fn used_by(&self, home: &Path, programs: &[sys::Program]) -> Option<String> {
+        if !rules::can_run(self.rec) {
+            return None;
+        }
+        let linked = self.moved_from.as_ref().map(|rel| home.join(rel));
+        let by = sys::running_from(programs, &self.abs).or_else(|| sys::running_from(programs, linked.as_deref()?));
+        by.map(str::to_owned)
+    }
+}
+
 impl Hit {
     fn new(rec: &'static str) -> Self {
         Hit { rec, cmd: rules::command(rec), ..Default::default() }
@@ -208,6 +243,9 @@ struct Ctx {
     in_bundle: bool,
     /// Project patterns (node_modules, target, …) may match here.
     pat_ok: bool,
+    /// This folder itself may be a virtual environment. Only a hidden one on a drive (`.venv`) may be
+    /// without `pat_ok`: what hidden folders there contain isn't a project's.
+    venv_ok: bool,
     /// Key of the enclosing worktree entry.
     wt: Option<Arc<str>>,
     depth: u32,
@@ -263,6 +301,16 @@ pub struct Scanner {
     trash_unreadable: AtomicBool,
     /// Scan only the home folder (tests).
     home_only: bool,
+    /// Scan this drive instead of the Mac.
+    drive: Option<Arc<Volume>>,
+    /// Home folders that are really on the drive: the path there, and the home-relative one.
+    moved: Vec<(String, String)>,
+    /// `.Trash`, or the drive's own.
+    trash: String,
+    /// Why the drive couldn't be scanned.
+    problem: Mutex<Option<String>>,
+    /// What was running when the first entry was found.
+    programs: std::sync::OnceLock<Vec<sys::Program>>,
     cancelled: AtomicBool,
 }
 
@@ -298,8 +346,46 @@ impl Scanner {
             unreadable_total: AtomicU64::new(0),
             trash_unreadable: AtomicBool::new(false),
             home_only: false,
+            drive: None,
+            moved: Vec::new(),
+            trash: ".Trash".into(),
+            problem: Mutex::default(),
+            programs: std::sync::OnceLock::new(),
             cancelled: AtomicBool::new(false),
         })
+    }
+
+    /// A scan of an external drive instead of the Mac. `home` is still needed to recognise the
+    /// folders in it that are links to the drive.
+    pub fn drive(home: impl Into<PathBuf>, volume: Volume) -> io::Result<Self> {
+        let mut scanner = Self::new(home)?;
+        scanner.dev = volume.dev;
+        scanner.moved = moved_folders(&scanner.home, &volume.path);
+        scanner.trash = volume.trash().display().to_string();
+        scanner.drive = Some(Arc::new(volume));
+        Ok(scanner)
+    }
+
+    /// Why a drive couldn't be scanned, once `run` has returned. Its report is then to be thrown away.
+    pub fn problem(&self) -> Option<String> {
+        self.problem.lock().ok().and_then(|p| p.clone())
+    }
+
+    fn check_drive(&self, root: Option<&Node>) {
+        let Some(drive) = &self.drive else { return };
+        let name = &drive.name;
+        let why = if !drive.connected() {
+            format!("“{name}” isn't connected any more.")
+        } else if root.is_some_and(|r| r.unreadable) {
+            format!(
+                "macOS didn't let Storage read “{name}”. Allow removable volumes for Storage in System Settings, Privacy & Security, Files and Folders, then scan again."
+            )
+        } else if root.is_none() && drive.is_backup() {
+            format!("Time Machine backs up to “{name}”. Storage leaves backups alone; remove old ones in Time Machine.")
+        } else {
+            return;
+        };
+        *self.problem.lock().unwrap() = Some(why);
     }
 
     /// Skips everything outside the home folder. For tests against a fake home.
@@ -339,6 +425,14 @@ impl Scanner {
     }
 
     fn roots(&self) -> Vec<Root> {
+        if let Some(d) = &self.drive {
+            return vec![Root {
+                path: d.path.clone(),
+                rel: d.path.display().to_string(),
+                cat: Cat::Other,
+                label: d.name.clone(),
+            }];
+        }
         let mut roots =
             vec![Root { path: self.home.clone(), rel: String::new(), cat: Cat::Other, label: "Home".into() }];
         if self.home_only {
@@ -365,6 +459,7 @@ impl Scanner {
 
     pub fn run(&self) -> Report {
         let started = Instant::now();
+        self.check_drive(None);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(THREADS)
             .stack_size(16 << 20)
@@ -372,12 +467,15 @@ impl Scanner {
             .build()
             .ok();
         let job = || {
+            if self.problem().is_some() {
+                return Vec::new();
+            }
             self.ollama();
             let roots = self.roots();
             // simctl takes a moment to answer, so ask while the walk runs.
             let (mut nodes, runtimes): (Vec<Node>, Option<Node>) = rayon::join(
                 || roots.par_iter().map(|r| self.walk_root(r)).collect(),
-                || if self.home_only { None } else { self.sim_runtimes() },
+                || if self.home_only || self.drive.is_some() { None } else { self.sim_runtimes() },
             );
             nodes.extend(runtimes);
             nodes
@@ -388,33 +486,34 @@ impl Scanner {
         };
         let mut entries = self.entries.lock().unwrap().clone();
         entries.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.key.cmp(&b.key)));
+        self.check_drive(nodes.first());
         nodes.retain(|n| n.size > 0 || n.path.as_deref() == Some(""));
 
         let scanned: u64 = nodes.iter().map(|n| n.size).sum();
-        let disk = sys::disk(&self.home);
-        let unscanned = (disk.total - disk.free).saturating_sub(scanned);
+        let disk = sys::disk(self.drive.as_ref().map_or(&self.home, |d| &d.path));
+        // A drive is one folder, so its own top level is the first thing to look at.
+        let (name, path, rest) = match &self.drive {
+            Some(d) => {
+                nodes = nodes.pop().map(|root| root.children).unwrap_or_default();
+                (d.name.clone(), Some(d.path.display().to_string()), "Not scanned")
+            }
+            None => ("This Mac".into(), None, "macOS & everything else"),
+        };
+        let unscanned = disk.used().saturating_sub(scanned);
         if !self.home_only && unscanned > 0 {
-            nodes.push(Node {
-                name: "macOS & everything else".into(),
-                size: unscanned,
-                cat: Cat::System,
-                virt: true,
-                ..Default::default()
-            });
+            nodes.push(Node { name: rest.into(), size: unscanned, cat: Cat::System, virt: true, ..Default::default() });
         }
         nodes.sort_by_key(|n| std::cmp::Reverse(n.size));
-        let tree = Node {
-            name: "This Mac".into(),
-            size: nodes.iter().map(|n| n.size).sum(),
-            children: nodes,
-            ..Default::default()
-        };
+        // Not the sum of the children: a small drive's can all be too small to have a node.
+        let size = scanned + if self.home_only { 0 } else { unscanned };
+        let tree = Node { name, path, size, children: nodes, ..Default::default() };
 
         Report {
             generated: sys::now(),
             seconds: (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             home: self.home.display().to_string(),
             computer: sys::computer_name(),
+            drive: self.drive.as_deref().cloned(),
             disk,
             scanned,
             files: self.files.load(Relaxed),
@@ -423,21 +522,25 @@ impl Scanner {
             entries,
             unreadable: std::mem::take(&mut *self.unreadable.lock().unwrap()),
             unreadable_total: self.unreadable_total.load(Relaxed),
-            full_access: self.home_only || sys::full_disk_access(),
+            // A drive has its own permission, and without it nothing on it could be read at all.
+            full_access: self.home_only || self.drive.is_some() || sys::full_disk_access(),
             trash_readable: !self.trash_unreadable.load(Relaxed),
+            trash: self.trash.clone(),
             tree,
         }
     }
 
     fn walk_root(&self, r: &Root) -> Node {
-        let home = r.rel.is_empty();
+        let drive = self.drive.is_some();
+        // The top of the home folder and of a drive get special treatment: depth 0.
+        let home = r.rel.is_empty() || drive;
         let ctx = Ctx {
             cat: (!home).then_some(r.cat),
             claimed: false,
             in_bundle: false,
-            pat_ok: false,
+            pat_ok: drive,
+            venv_ok: drive,
             wt: None,
-            // The home folder's children get special treatment at depth 0.
             depth: if home { 0 } else { 1 },
             tree_depth: 0,
             activity: 0,
@@ -454,13 +557,21 @@ impl Scanner {
         node
     }
 
-    fn push(&self, e: Entry) {
+    fn push(&self, mut e: Entry) {
+        e.drive.clone_from(&self.drive);
+        if self.drive.is_some() {
+            e.moved_from = self.moved_from(&e.path);
+        }
+        if e.hold.is_none() && e.cmd.is_none() {
+            let programs = self.programs.get_or_init(sys::programs);
+            e.hold = e.used_by(&self.home, programs).map(|by| format!("in use by {by}"));
+        }
         self.entries.lock().unwrap().push(e);
     }
 
     fn note_unreadable(&self, rel: String) {
         self.unreadable_total.fetch_add(1, Relaxed);
-        if rel == ".Trash" {
+        if rel == self.trash {
             self.trash_unreadable.store(true, Relaxed);
         }
         let mut u = self.unreadable.lock().unwrap();
@@ -496,6 +607,18 @@ impl Scanner {
 
     fn owned(&self, path: &Path) -> bool {
         fs::symlink_metadata(path).is_ok_and(|m| m.uid() == self.uid)
+    }
+
+    /// Whether nothing in the folder `dir` has changed after `cutoff`, nor the folder itself. Stops at
+    /// the first thing that has, or when the scan is stopped. What can't be read could have changed at
+    /// any time.
+    fn untouched_since(&self, dir: &Path, cutoff: i64) -> bool {
+        if self.cancelled() || sys::mtime(dir) > cutoff {
+            return false;
+        }
+        let Ok((items, 0)) = bulk::list_counting(dir, false) else { return false };
+        items.iter().all(|i| i.mtime <= cutoff)
+            && items.iter().filter(|i| i.kind == Kind::Dir).all(|i| self.untouched_since(&dir.join(&i.name), cutoff))
     }
 
     // ---- walking -----------------------------------------------------------------------
@@ -539,14 +662,20 @@ impl Scanner {
         {
             hit = Some(Hit { gitdir: Some(gitdir), ..Hit::new("worktrees") });
             ctx.cat = Some(Cat::Worktrees);
-            ctx.pat_ok = true;
+            (ctx.pat_ok, ctx.venv_ok) = (true, true);
             ctx.wt = Some(Arc::from(rules::key("worktrees", rel)));
             own_wt = true;
+        }
+        // Where Ollama was told to keep its models. Only `ollama rm` knows which blob is whose, so
+        // they aren't offered as large files.
+        if self.drive.is_some() && names.contains("blobs") && names.contains("manifests") {
+            ctx.cat = Some(Cat::Models);
+            ctx.claimed = true;
         }
         if ctx.depth > 0 && matches!(ctx.cat, None | Some(Cat::Other)) && !ctx.in_bundle && is_project {
             ctx.cat = Some(Cat::Code);
         }
-        if hit.is_none() && !ctx.claimed && ctx.pat_ok && names.contains("pyvenv.cfg") {
+        if hit.is_none() && !ctx.claimed && ctx.venv_ok && !ctx.in_bundle && names.contains("pyvenv.cfg") {
             hit = Some(Hit { idle_days: self.idle(ctx.activity), ..Hit::new("venv").label(rel) });
             if ctx.cat != Some(Cat::Worktrees) {
                 ctx.cat = Some(Cat::Deps);
@@ -565,24 +694,41 @@ impl Scanner {
                         if item.dev != self.dev {
                             return Node::default();
                         }
+                        if self.drive.is_some() && ctx.depth == 0 {
+                            if cname == ".Trashes" {
+                                return self.drive_trash();
+                            }
+                            if rules::DRIVE_SYSTEM.contains(&cname.as_str()) {
+                                return Node::default();
+                            }
+                        }
                         // Nothing inside an app bundle or a repository's own storage is offered.
                         let bundle = ctx.in_bundle || rules::is_bundle(cname) || rules::is_vcs(cname);
-                        let chit = if claim_kids {
+                        // On a drive that keeps owners, what another Mac's user left there isn't ours to clear.
+                        // And caches are known by name there, which says nothing inside a bundle.
+                        let not_ours = self.drive.is_some()
+                            && (item.uid != self.uid || (ctx.in_bundle && self.moved_from(&crel).is_none()));
+                        let chit = if claim_kids || not_ours {
                             None
                         } else {
                             self.match_dir(&crel, rel, cname, &names, ctx.pat_ok && !bundle, activity)
                         };
-                        let ccat = rules::child_cat(ctx.cat, chit.as_ref().map(|h| h.rec), &crel);
-                        let pat_ok = if ctx.depth > 0 {
+                        let ccat = rules::child_cat(ctx.cat, chit.as_ref().map(|h| h.rec), &self.cat_path(&crel));
+                        let pat_ok = if self.drive.is_some() {
+                            ctx.pat_ok && (ctx.wt.is_some() || self.drive_pat_ok(&crel, cname, ctx.depth))
+                        } else if ctx.depth > 0 {
                             ctx.pat_ok
                         } else {
                             !(cname.starts_with('.') || cname == "Library" || cname == "Applications")
                         };
+                        // The top of a drive is like that of a home folder, where `.name` is a tool's.
+                        let hidden = self.drive.is_some() && ctx.depth > 0 && cname.starts_with('.');
                         let kid = Ctx {
                             cat: ccat,
                             claimed: claim_kids,
                             in_bundle: bundle,
                             pat_ok,
+                            venv_ok: pat_ok || (hidden && ctx.pat_ok && self.moved_from(&crel).is_none()),
                             wt: ctx.wt.clone(),
                             depth: ctx.depth + 1,
                             tree_depth: ctx.tree_depth + 1,
@@ -617,7 +763,8 @@ impl Scanner {
                 let inspect =
                     || if self.cancelled() { Worktree::default() } else { git::inspect(path, rel, gitdir, &self.home) };
                 let (kids, mut info) = rayon::join(walk_kids, inspect);
-                info.busy = self.live().cwds.as_ref().is_some_and(|c| c.iter().any(|cwd| cwd.starts_with(path)));
+                info.busy = self.live().cwds.as_ref().is_some_and(|c| c.iter().any(|cwd| cwd.starts_with(path)))
+                    || sys::running_from(self.programs.get_or_init(sys::programs), path).is_some();
                 (kids, Some(info))
             }
             None => (walk_kids(), None),
@@ -657,7 +804,7 @@ impl Scanner {
                     ident,
                     scanned: self.now,
                     min_age: h.min_age,
-                    trashed: None,
+                    ..Default::default()
                 });
             }
         }
@@ -681,6 +828,90 @@ impl Scanner {
         newest.max(sys::mtime(&gitdir.join("index")))
     }
 
+    // ---- external drives ---------------------------------------------------------------
+
+    /// The home-relative path of something on the drive that a link in the home folder leads to.
+    fn moved_from(&self, path: &str) -> Option<String> {
+        self.moved.iter().find_map(|(real, home)| {
+            let rest = path.strip_prefix(real.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| format!("{home}{rest}"))
+        })
+    }
+
+    /// The path that decides a folder's category. The top of a drive is read like the top of a home
+    /// folder: `Projects` means the same there.
+    fn cat_path<'a>(&self, crel: &'a str) -> Cow<'a, str> {
+        let Some(drive) = &self.drive else { return Cow::Borrowed(crel) };
+        if let Some(home) = self.moved_from(crel) {
+            return Cow::Owned(home);
+        }
+        let rel = drive.path.to_str().and_then(|p| crel.strip_prefix(p)).unwrap_or(crel);
+        // Apps are told apart by name, under `/Applications/`.
+        Cow::Borrowed(if rel.starts_with("/Applications/") { rel } else { rel.trim_start_matches('/') })
+    }
+
+    /// Whether project patterns may match below the folder `name` of a drive.
+    fn drive_pat_ok(&self, crel: &str, name: &str, depth: u32) -> bool {
+        let macos = depth == 0 && rules::DRIVE_MACOS.contains(&name);
+        let moved = self.moved_from(crel).is_some_and(|h| rules::off_limits(h.split('/').next().unwrap_or(&h)));
+        !rules::off_limits(name) && !macos && !moved
+    }
+
+    /// The user's Trash on the drive. The folder holding everyone's can be entered but not listed.
+    fn drive_trash(&self) -> Node {
+        let path = Path::new(&self.trash);
+        let Ok(md) = fs::symlink_metadata(path) else { return Node::default() };
+        if !md.is_dir() || md.dev() != self.dev {
+            return Node::default();
+        }
+        let ctx = Ctx {
+            cat: Some(Cat::Trash),
+            claimed: false,
+            in_bundle: false,
+            pat_ok: false,
+            venv_ok: false,
+            wt: None,
+            depth: 1,
+            tree_depth: 1,
+            activity: 0,
+            quiet: false,
+            mtime: md.mtime(),
+        };
+        let node = self.walk(path, &self.trash, ctx, Some(Hit::new("trash")), Some((md.dev(), md.ino())));
+        Node { name: "Trash".into(), path: Some(self.trash.clone()), ..node }
+    }
+
+    fn match_drive(
+        &self,
+        crel: &str,
+        prel: &str,
+        name: &str,
+        siblings: &HashSet<&str>,
+        pat_ok: bool,
+        activity: i64,
+    ) -> Option<Hit> {
+        if let Some(home) = self.moved_from(crel) {
+            let (parent, name) = home.rsplit_once('/').unwrap_or(("", &home));
+            let hit = self.match_home(&home, parent, name, siblings, false, activity);
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        if let Some(id) = rules::copied(crel) {
+            return Some(Hit::new(id));
+        }
+        // Hugging Face's cache, wherever `HF_HOME` put it.
+        let model = ["models--", "datasets--", "spaces--"].iter().any(|kind| name.starts_with(kind));
+        if model && prel.ends_with("/hub") {
+            return Some(Hit::new("mlmodels").label(name));
+        }
+        // Xcode's, when its settings point here. Next to a project the build rules know it already.
+        if name == "DerivedData" && Path::new(crel).join("ModuleCache.noindex").is_dir() {
+            return Some(Hit::new("xcode_dd"));
+        }
+        if pat_ok { self.match_project(crel, prel, name, siblings, activity) } else { None }
+    }
+
     // ---- matching ----------------------------------------------------------------------
 
     fn match_dir(
@@ -692,9 +923,25 @@ impl Scanner {
         pat_ok: bool,
         activity: i64,
     ) -> Option<Hit> {
-        if crel.starts_with('/') {
-            return self.match_outside(crel, prel, name);
+        if self.drive.is_some() {
+            self.match_drive(crel, prel, name, siblings, pat_ok, activity)
+        } else if crel.starts_with('/') {
+            self.match_outside(crel, prel, name)
+        } else {
+            self.match_home(crel, prel, name, siblings, pat_ok, activity)
         }
+    }
+
+    /// Rules for a folder in the home folder. `crel` and `prel` are home-relative.
+    fn match_home(
+        &self,
+        crel: &str,
+        prel: &str,
+        name: &str,
+        siblings: &HashSet<&str>,
+        pat_ok: bool,
+        activity: i64,
+    ) -> Option<Hit> {
         if rules::SKIP.contains(crel) {
             return None;
         }
@@ -733,18 +980,26 @@ impl Scanner {
             let app = rest.split('/').next().unwrap_or(rest);
             return Some(Hit { hold: self.app_hold(app), ..Hit::new("electron").label(format!("{app}: {name}")) });
         }
-        if pat_ok {
-            if name == "node_modules" && siblings.contains("package.json") {
-                return Some(Hit { idle_days: self.idle(activity), ..Hit::new("node_modules").label(prel) });
-            }
-            if rules::BUILD_DIRS.contains(&name)
-                || rules::build_with(name, siblings.iter().copied())
-                || rules::BUILD_INSIDE.contains(&(pname, name))
-            {
-                return Some(Hit { idle_days: self.idle(activity), ..Hit::new("build").label(crel) });
-            }
+        if pat_ok { self.match_project(crel, prel, name, siblings, activity) } else { None }
+    }
+
+    /// A project's dependencies and build output, recognised by name and by what is next to them.
+    fn match_project(
+        &self,
+        crel: &str,
+        prel: &str,
+        name: &str,
+        siblings: &HashSet<&str>,
+        activity: i64,
+    ) -> Option<Hit> {
+        if name == "node_modules" && siblings.contains("package.json") {
+            return Some(Hit { idle_days: self.idle(activity), ..Hit::new("node_modules").label(prel) });
         }
-        None
+        let parent = prel.rsplit('/').next().unwrap_or(prel);
+        let build = rules::BUILD_DIRS.contains(&name)
+            || rules::build_with(name, siblings.iter().copied())
+            || rules::BUILD_INSIDE.contains(&(parent, name));
+        build.then(|| Hit { idle_days: self.idle(activity), ..Hit::new("build").label(crel) })
     }
 
     /// Rules for folders outside the home folder. Only items the user owns are offered.
@@ -810,7 +1065,14 @@ impl Scanner {
                 };
                 Some(Hit { mtime: Some(sys::mtime(&full)), ..hit.label(format!("{app} · {shown}")) })
             }
-            "downloads" => Some(Hit { min_age: OLD_DOWNLOAD, min_size: DOWNLOAD_MIN, ..hit.label(name) }),
+            // One still in use isn't an entry, and mustn't claim what is in it: a project unpacked
+            // there last week has dependencies and build output like any other.
+            "downloads" => self.untouched_since(&full, self.now - OLD_DOWNLOAD).then(|| Hit {
+                min_age: OLD_DOWNLOAD,
+                min_size: DOWNLOAD_MIN,
+                ..hit.label(name)
+            }),
+            "npm" => Some(hit.label(format!("npx: {}", npx_package(&full).unwrap_or_else(|| name.to_owned())))),
             "iosbackups" => {
                 let info: plist::Dictionary = plist::from_file(full.join("Info.plist")).unwrap_or_default();
                 let text = |key: &str| info.get(key).and_then(|v| v.as_string()).map(str::to_owned);
@@ -902,6 +1164,11 @@ impl Scanner {
 
     fn match_file(&self, dir: &Path, crel: &str, prel: &str, item: &Item, ctx: &Ctx, cat: Cat) {
         let (name, size) = (item.name.as_str(), item.size);
+        if self.drive.is_some() && item.uid != self.uid {
+            return;
+        }
+        // Docker Desktop's disk image, moved to a drive in its settings.
+        let docker_here = self.drive.is_some() && name == "Docker.raw";
         let entry =
             |rec: &'static str, label: Option<String>, cmd: Option<Vec<String>>, idle_days: Option<u32>| Entry {
                 key: rules::key(rec, crel),
@@ -923,7 +1190,8 @@ impl Scanner {
                 },
                 ..Default::default()
             };
-        if let Some(&id) = rules::FIXED_FILES.get(crel) {
+        let fixed = rules::FIXED_FILES.get(crel).copied().or(docker_here.then_some("docker"));
+        if let Some(id) = fixed {
             let mut e = entry(id, None, rules::command(id), None);
             if id == "docker" {
                 e.hold = Some(rules::DOCKER_CLEANUP_HOLD.to_owned());
@@ -931,7 +1199,7 @@ impl Scanner {
             self.push(e);
             return;
         }
-        if crel.starts_with('/') {
+        if crel.starts_with('/') && self.drive.is_none() {
             // Loose files in /tmp, like disk images and archives tools stage there.
             let label = if prel == "/private/tmp" {
                 Some(name.to_owned())
@@ -960,8 +1228,14 @@ impl Scanner {
             }
             return;
         }
+        let moved = self.moved_from(crel);
+        let (crel, prel) = match &moved {
+            Some(home) => (home.as_str(), home.rsplit_once('/').map_or("", |(parent, _)| parent)),
+            None => (crel, prel),
+        };
         let top = crel.split('/').next().unwrap_or(crel);
-        if ctx.in_bundle || ctx.wt.is_some() || top.starts_with('.') || top == "Library" || top == "Applications" {
+        let closed = if self.drive.is_some() { !ctx.pat_ok } else { rules::off_limits(top) };
+        if ctx.in_bundle || ctx.wt.is_some() || closed {
             return;
         }
         let ext = rules::ext(name);
@@ -998,7 +1272,7 @@ impl Scanner {
                         let mut cmd = Command::new("du");
                         // Error messages in English, for `du_size`.
                         cmd.arg("-sk").arg(path.join(child)).env("LC_ALL", "C");
-                        sys::run(cmd, Some(CLOUD_TIMEOUT.min(left)))
+                        sys::run_controlled(cmd, CLOUD_TIMEOUT.min(left), &self.cancelled, OUTPUT_LIMIT)
                     })
                     .flatten()
                     .and_then(|o| du_size(&o));
@@ -1029,7 +1303,7 @@ impl Scanner {
         }
         let mut cmd = Command::new(simctl);
         cmd.args(["runtime", "list", "-j"]);
-        let out = sys::run(cmd, Some(Duration::from_secs(30))).filter(|o| o.ok)?;
+        let out = sys::run_controlled(cmd, Duration::from_secs(30), &self.cancelled, OUTPUT_LIMIT).filter(|o| o.ok)?;
         let list: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&out.stdout).ok()?;
         let mut kids = Vec::new();
         for rt in list.values() {
@@ -1082,7 +1356,12 @@ impl Scanner {
 
     /// Ollama stores models as content-addressed blobs; the manifests say which model each belongs to.
     fn ollama(&self) {
+        // Models moved to a drive free space there, so they are offered with that drive.
         let mdir = self.home.join(".ollama/models/manifests");
+        let stored = fs::metadata(self.home.join(".ollama/models/blobs")).or_else(|_| fs::metadata(&mdir));
+        if !stored.is_ok_and(|m| m.dev() == self.dev) {
+            return;
+        }
         let mut stack = vec![mdir.clone()];
         // (name, [(digest, size)]) per model tag.
         let mut models: Vec<(String, Vec<(String, u64)>)> = Vec::new();
@@ -1145,21 +1424,48 @@ impl Scanner {
             }
             let own: u64 = inside.iter().filter(|(d, (n, _))| uses[*d] == *n).map(|(_, (_, size))| size).sum();
             let blob = format!(".ollama/models/blobs/{}", weights.replace(':', "-"));
+            let mut abs = self.home.join(&blob);
+            let mut path = blob;
+            if self.drive.is_some() {
+                abs = fs::canonicalize(&abs).unwrap_or(abs);
+                path = abs.display().to_string();
+            }
             let label = names.join(", ");
             self.push(Entry {
                 key: rules::key("ollama", &label),
                 rec: "ollama",
-                path: blob.clone(),
+                path,
                 size: own,
                 cat: Cat::Models,
                 label: Some(label),
                 cmd: Some(["ollama", "rm"].into_iter().map(String::from).chain(names).collect()),
-                abs: self.home.join(blob),
+                abs,
                 scanned: self.now,
                 ..Default::default()
             });
         }
     }
+}
+
+/// The folders of `home` that are links to somewhere below `mount`, as (path there, home-relative
+/// path), the deepest first. Tools' folders are often moved to a drive this way.
+fn moved_folders(home: &Path, mount: &Path) -> Vec<(String, String)> {
+    let mut moved: Vec<(String, String)> = rules::home_paths()
+        .filter_map(|rel| {
+            let real = fs::canonicalize(home.join(rel)).ok()?;
+            real.starts_with(mount).then(|| (real.display().to_string(), rel.to_owned()))
+        })
+        .collect();
+    moved.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+    moved.dedup_by(|a, b| a.0 == b.0);
+    moved
+}
+
+/// The packages an `npx` folder was made to run, from the manifest npx writes in it.
+fn npx_package(dir: &Path) -> Option<String> {
+    let manifest: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("package.json")).ok()?).ok()?;
+    let names: Vec<&str> = manifest["dependencies"].as_object()?.keys().map(String::as_str).collect();
+    (!names.is_empty()).then(|| names.join(", "))
 }
 
 /// Whether a cache folder named `name` (an app's name or bundle identifier) belongs to one of the
@@ -1319,6 +1625,17 @@ fn parse_iso_date(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_a_scan_stops_the_look_through_downloads() {
+        let home = std::env::temp_dir().join(format!("storage-untouched-{}", std::process::id()));
+        fs::create_dir_all(home.join("Downloads/old/deep")).unwrap();
+        let scanner = Scanner::new(&home).unwrap().home_only();
+        assert!(scanner.untouched_since(&home.join("Downloads/old"), i64::MAX));
+        scanner.cancel();
+        assert!(!scanner.untouched_since(&home.join("Downloads/old"), i64::MAX));
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn du_totals_skip_only_what_icloud_keeps_in_the_cloud() {

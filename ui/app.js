@@ -1,8 +1,10 @@
 "use strict";
 
 /* Storage UI. Filesystem commands:
-   scan(onProgress) → Report, clean(keys, onProgress) → summary, disk() → {total, free}.
-   The UI only ever sends entry keys; the backend decides what they point at. */
+   drives() → the external drives connected, scan(drive, onProgress) → Report,
+   clean(drive, keys, onProgress) → summary, disk(drive) → {total, free, held}.
+   `drive` is an id from `drives`, or null for the Mac. The UI only ever sends ids and entry keys;
+   the backend decides what they point at. */
 
 const TAURI = window.__TAURI__;
 const invoke = (cmd, args) => TAURI.core.invoke(cmd, args);
@@ -26,6 +28,8 @@ const GLYPHS = {
   other: [".......", "###....", "#######", "#.....#", "#.....#", "#######", "......."],
   system: ["...#...", ".#####.", ".##.##.", "###.###", ".##.##.", ".#####.", "...#..."],
   all: ["...#...", "...#...", ".#.#.#.", "..###..", "#######", "..###..", ".#.#.#."],
+  mac: [".#####.", ".#...#.", ".#...#.", ".#####.", ".......", "#######", "......."],
+  drive: [".......", "#######", "#.....#", "#######", "#...#.#", "#######", "......."],
 };
 
 const CATS = [
@@ -60,6 +64,7 @@ function fmt(n) {
   return Math.round(n) + " B";
 }
 const gb = (n) => (n / 1e9).toFixed(1) + " GB";
+const used = (n) => (n >= 1e12 ? fmt(n) : gb(n));
 const diskSize = (n) => (n >= 1e12 ? +(n / 1e12).toFixed(1) + " TB" : Math.round(n / 1e9) + " GB");
 const plural = (n, one, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
 function ago(seconds) {
@@ -86,49 +91,62 @@ const SPINNER = `<span class="spinner">${Array.from({ length: 8 }, (_, i) => `<i
 
 const ACTIVE_SECONDS = 2 * 3600; // a worktree touched this recently is probably still in use
 
-const S = {
+/** What belongs to the results of one drive (or the Mac). Set aside while another one is shown. */
+const results = () => ({
   phase: "idle", // idle | scanning | ready | cleaning | error
   error: "",
-  disk: { total: 0, free: 0 },
+  disk: { total: 0, free: 0, held: 0 },
   cats: {},
   scanned: 0,
   files: 0,
-  scanPath: "",
   usedAtScan: 0,
   system: 0,
   freed: 0,
   report: null,
-  recs: new Map(),
   entries: new Map(),
   sel: new Set(),
   open: new Set(),
-  tab: "clean",
-  hover: null,
-  current: null,
   sugIdx: 0,
-  progress: 0, // 0..1 while scanning, when an earlier scan says how much there is to do
-  live: false, // the bar fills from the scan itself, because there's no earlier result to show
   last: null, // summary of the last finished scan, kept across launches
   result: null, // outcome of the last cleanup
   showIssues: false,
-  done: 0,
-  todo: 0,
+  stopped: false,
   filter: "",
   wtFilter: "all",
   wtAll: false,
-  keep: new Set(), // entry keys the user asked never to have suggested, kept across launches
   more: new Map(), // how many rows a long list shows
   intro: false, // first launch without Full Disk Access: explain before scanning
+});
+
+const S = {
+  ...results(),
+  drive: null, // the external drive being shown; null for the Mac
+  drives: [], // the ones connected
+  stash: new Map(), // drive id → the results of one that isn't being shown
+  rescanSoon: false, // access was granted while something else was going on
+  flash: "", // said in the status line for a moment
+  scanPath: "",
+  recs: new Map(),
+  tab: "clean",
+  hover: null,
+  current: null,
+  progress: 0, // 0..1 while scanning, when an earlier scan says how much there is to do
+  live: false, // the bar fills from the scan itself, because there's no earlier result to show
+  done: 0,
+  todo: 0,
+  keep: new Set(), // entry keys the user asked never to have suggested, kept across launches
 };
+const driveId = (d = S.drive) => (d ? d.id : null);
 
 const REDUCED = window.matchMedia("(prefers-reduced-motion: reduce)");
 
 /* The last scan's totals, so the next launch has something to show (and a progress figure) straight away.
    Storage can be unavailable; nothing depends on it. */
 const LAST_KEY = "storage.lastScan";
+const lastKey = () => (S.drive ? `${LAST_KEY}.${S.drive.id}` : LAST_KEY);
 function loadLast() {
   try {
-    const v = JSON.parse(localStorage.getItem(LAST_KEY));
+    const v = JSON.parse(localStorage.getItem(lastKey()));
     return v && v.cats && v.files ? v : null;
   } catch (_) {
     return null;
@@ -141,7 +159,7 @@ function saveLast(r) {
 }
 function storeLast() {
   try {
-    localStorage.setItem(LAST_KEY, JSON.stringify(S.last));
+    localStorage.setItem(lastKey(), JSON.stringify(S.last));
   } catch (_) { /* fine */ }
 }
 /** After a cleanup: what's remembered for the next launch is what is still there, not what was scanned. */
@@ -181,13 +199,34 @@ function heldWhy(e) {
   if (e.idle_days != null && e.idle_days < 3) return "used recently";
   return "";
 }
-/** A worktree with data Storage couldn't look through (unreadable, or too much of it). It can't
-    show that nothing changed there, so cleanup always declines it; the UI doesn't offer it. */
-const uncheckable = (e) => !!(e && e.worktree && e.worktree.partial);
-/** Whether macOS let the scan read the Trash. Without Full Disk Access it can't be emptied from here either. */
+/** Why cleanup always declines this entry, if it does; the UI doesn't offer it then. */
+function declined(e) {
+  if (!e) return "";
+  if (e.rec === "docker") return "Storage can't tell what pruning Docker would remove, so it won't. Review it in Docker Desktop.";
+  // Unreadable data in it, or too much to look through: nothing could show that it hasn't changed.
+  if (e.worktree?.partial) return "Storage can't check this worktree for changes, so it won't remove it.";
+  if (e.worktree?.away) return `Its repository is on “${e.worktree.away}”, which isn't connected. Connect it and scan again.`;
+  return "";
+}
 /** macOS hid the Trash from the scan (no Full Disk Access): emptying it here removes only what Storage moved there. */
 const trashLocked = () => !!S.report && S.report.trash_readable === false;
+/* Finder's idea of used and available: space macOS gives up by itself when it's needed (`held`, mostly
+   local snapshots of files deleted in the last day) is available. Counting it as used made the figure
+   ignore everything that was cleared. */
+const availableOn = (d) => d.free + (d.held || 0);
+const usedOn = (d) => Math.max(0, d.total - availableOn(d));
 const usedNow = () => Math.max(0, S.usedAtScan - S.freed);
+/** Takes the system's figures as they are now. What isn't in a category is the system's. */
+function setDisk(d) {
+  S.disk = d;
+  S.usedAtScan = usedOn(d);
+  S.freed = 0;
+  S.system = Math.max(0, S.usedAtScan - Object.values(S.cats).reduce((a, b) => a + b, 0));
+}
+/** The Trash that what is cleared here goes to: a drive has its own. */
+const trashPath = () => (S.report && S.report.trash) || ".Trash";
+const trashKey = () => "trash|" + trashPath();
+const here = () => (S.drive ? `“${S.drive.name}”` : "this Mac");
 const isBusy = () => S.phase === "scanning" || S.phase === "cleaning" || DockerPanel.busy();
 const bytesOf = (id) => (S.cats[id] || 0) + (id === "system" ? S.system : 0);
 /** `~/path` for home-relative paths; paths outside home are absolute already. */
@@ -332,11 +371,11 @@ class DotBar {
     this.sweep = ds < 0 || still ? S.progress : this.sweep + ds * (1 - Math.exp(-dt / 180));
 
     // header number
-    const used = usedNow();
-    this.shownUsed = still ? used : this.shownUsed + (used - this.shownUsed) * (1 - Math.exp(-dt / 260));
-    if (Math.abs(used - this.shownUsed) < 5e6) this.shownUsed = used;
+    const goal = usedNow();
+    this.shownUsed = still ? goal : this.shownUsed + (goal - this.shownUsed) * (1 - Math.exp(-dt / 260));
+    if (Math.abs(goal - this.shownUsed) < 5e6) this.shownUsed = goal;
     else moving = true;
-    const text = gb(this.shownUsed);
+    const text = used(this.shownUsed);
     if (text !== this.usedText) $("#usedNum").textContent = this.usedText = text;
 
     this.draw(t, dt, still);
@@ -477,12 +516,25 @@ class DotBar {
 
 /* ---------- hero: status, legend, suggestions ---------- */
 
+const PURGEABLE = "Space macOS frees by itself when it's needed: mostly Time Machine's hourly local snapshots, which hold on to deleted files for about a day. Finder counts it as available too, though it can take a while to notice what was just cleared; df doesn't.";
+const DRIVE_DESC = {
+  other: "Documents, media and anything else on the drive.",
+  system: "Apps, other volumes on the same disk, what macOS keeps on the drive, and anything Storage can't read.",
+};
+
+function availableHTML(bytes) {
+  const held = S.disk.held || 0;
+  return `<span class="muted num">${fmt(bytes)} available</span>${held > 1e8 ? `<span class="dim num" title="${esc(PURGEABLE)}">· ${fmt(held)} of it purgeable</span>` : ""}`;
+}
+
 function renderStatus() {
   const el = $("#status");
   let html;
   if (S.hover) {
     const c = CAT[S.hover];
-    html = `${glyph(c.id)}<b>${esc(c.name)}</b><span class="muted num">${fmt(bytesOf(c.id))}</span><span class="desc">${esc(c.desc)}</span>`;
+    html = `${glyph(c.id)}<b>${esc(c.name)}</b><span class="muted num">${fmt(bytesOf(c.id))}</span><span class="desc">${esc((S.drive && DRIVE_DESC[c.id]) || c.desc)}</span>`;
+  } else if (S.flash) {
+    html = `<span class="warn">${esc(S.flash)}</span>`;
   } else if (S.phase === "scanning") {
     const pct = S.progress > 0 ? `<span class="num">${Math.round(S.progress * 100)}%</span>` : "";
     const files = S.files ? `<span class="dim num">${S.files.toLocaleString()} files</span>` : "";
@@ -494,10 +546,14 @@ function renderStatus() {
   } else if (S.report) {
     const un = S.report.unreadable.length;
     const total = Math.max(un, S.report.unreadable_total || 0);
-    const hidden = un && S.hideAccess ? `<span class="dim">·</span><button type="button" class="linkbtn" data-act="showaccess">${total.toLocaleString()} unreadable ${total === 1 ? "folder" : "folders"}</button>` : "";
-    html = `<span class="muted num">${fmt(Math.max(0, S.disk.total - usedNow()))} available</span><span class="dim num">· ${plural(S.report.files, "file")} scanned in ${Math.max(1, Math.round(S.report.seconds))} s</span>${hidden}`;
+    // The way back to the hidden note. It says when access is missing: a count alone looks like there's nothing to do.
+    const [text, cls] = S.report.full_access === false
+      ? ["No Full Disk Access", " warn"]
+      : [`${total.toLocaleString()} unreadable ${total === 1 ? "folder" : "folders"}`, ""];
+    const hidden = un && S.hideAccess ? `<span class="dim">·</span><button type="button" class="linkbtn${cls}" data-act="showaccess" title="${plural(total, "folder")} couldn't be read">${text}</button>` : "";
+    html = `${availableHTML(Math.max(0, S.disk.total - usedNow()))}<span class="dim num files">· ${plural(S.report.files, "file")} scanned in ${Math.max(1, Math.round(S.report.seconds))} s</span>${hidden}`;
   } else {
-    html = S.disk.total ? `<span class="muted num">${fmt(S.disk.free)} available</span>` : "";
+    html = S.disk.total ? availableHTML(availableOn(S.disk)) : "";
   }
   if (el.innerHTML !== html) el.innerHTML = html;
 }
@@ -544,6 +600,12 @@ function suggestible(e) {
   return autoOk(e) && (e.rec !== "node_modules" || e.idle_days >= 30);
 }
 
+/** Clearing what tools fill again right away frees little for long. The cleanup log knows which that is. */
+function refillNote(es) {
+  const back = es.filter((e) => e.cleared && now() - e.cleared.at < 7 * 86400);
+  return sum(back) > sum(es) / 2 ? ` <span class="muted">Most of it has come back since you last cleared it.</span>` : "";
+}
+
 function suggestions() {
   if (S.phase !== "ready") return [];
   const groups = new Map();
@@ -564,7 +626,7 @@ function suggestions() {
     const min = cat === "trash" ? 500e6 : 150e6;
     if (bytes < min || !SUGGEST[cat]) continue;
     const [text, action, what] = SUGGEST[cat](bytes, es.length);
-    out.push({ cat, keys: es.map((e) => e.key), bytes, text, action, what });
+    out.push({ cat, keys: es.map((e) => e.key), bytes, text: text + refillNote(es), action, what });
   }
   out.sort((a, b) => (a.cat === "trash") - (b.cat === "trash") || b.bytes - a.bytes);
   // Everything that's rebuilt automatically, in one step.
@@ -574,9 +636,9 @@ function suggestions() {
     const what = safe.map((s) => s.what);
     const list = what.slice(0, -1).join(", ") + " and " + what[what.length - 1];
     const picked = new Set(safe.flatMap((s) => s.keys));
-    const rest = sum(effective(new Set([...S.entries.keys()].filter((k) => !picked.has(k) && !S.entries.get(k).parent))));
+    const rest = sum([...S.entries.values()].filter((e) => !picked.has(e.key) && !e.parent && !declined(e)));
     out.unshift({ cat: "all", keys: [...picked], bytes, primary: true, action: `Clear ${fmt(bytes)}`,
-      text: `<b>${fmt(bytes)}</b> is safe to clear: ${esc(list)}. Your tools rebuild it.${rest > 1e8 ? ` <span class="muted">Another ${fmt(rest)} is yours to review below.</span>` : ""}` });
+      text: `<b>${fmt(bytes)}</b> is safe to clear: ${esc(list)}. Your tools rebuild it.${refillNote([...picked].map((k) => S.entries.get(k)))}${rest > 1e8 ? ` <span class="muted">Another ${fmt(rest)} is yours to review below.</span>` : ""}` });
   }
   return out;
 }
@@ -585,19 +647,23 @@ function resultHTML(r) {
   const parts = [];
   if (r.deleted) parts.push(`Deleted ${fmt(r.deleted)}`);
   if (r.trashed) parts.push(`${parts.length ? "moved" : "Moved"} ${fmt(r.trashed)} to the Trash`);
-  if (r.docker) parts.push(`${parts.length ? "pruned" : "Pruned"} Docker`);
   const n = r.errors.length;
   const bits = [];
   if (parts.length) bits.push(`<b>${esc(parts.join(", "))}.</b>`);
   if (r.stopped) bits.push("Stopped before the rest.");
   if (n) bits.push(`<span class="warn">${plural(n, "item")} couldn't be cleared.</span>`);
+  if (r.gone) bits.push(`${plural(r.gone, "item")} had already gone.`);
   if (!bits.length) bits.push("Nothing was cleared.");
   const more = [];
-  if (parts.length) more.push(`${fmt(S.disk.free)} available now${r.gained > 5e6 ? `, ${fmt(r.gained)} more than before` : ""}.`);
-  // The system reports far less back than was deleted: usually snapshots holding on to it.
-  if (r.gained != null && r.deleted > 1e9 && r.gained < r.deleted / 2) more.push("macOS hasn't released all of it yet; snapshots can hold deleted files for a while.");
+  if (parts.length && r.available != null) {
+    more.push(`${fmt(r.available)} available now${r.gained > 5e6 ? `, ${fmt(r.gained)} more than before` : ""}.`);
+    // Available, but not empty yet: this is what `df` and other tools don't show as free.
+    if (r.held > 1e8) more.push(`${r.snapshots ? plural(r.snapshots, "local snapshot") : "macOS"} still ${r.snapshots > 1 ? "hold" : "holds"} ${fmt(r.held)} of that; macOS lets it go within a day, or when the space is needed.`);
+    if (r.trashed > 1e8) more.push("What went to the Trash takes up space until you empty it.");
+    if (r.deleted > 1e9 && r.gained < r.deleted / 2) more.push("That's less than was deleted: some of it was shared with other files, or is already being written again.");
+  }
   if (more.length) bits.push(`<small class="num">${esc(more.join(" "))}</small>`);
-  const trash = S.entries.get("trash|.Trash");
+  const trash = S.entries.get(trashKey());
   const buttons = [`<button type="button" class="linkbtn" data-act="log" title="A record of everything Storage has cleared">Log</button>`];
   if (n) buttons.push(`<button type="button" class="btn" data-act="issues" aria-expanded="${S.showIssues}">${S.showIssues ? "Hide details" : "Show details"}</button>`);
   if (r.trashed && trash) buttons.push(`<button type="button" class="btn" data-act="emptytrash">Empty Trash</button>`);
@@ -623,7 +689,7 @@ function renderSuggest() {
       // First launch, and macOS is hiding protected folders: say so before the scan sets off its prompts.
       el.innerHTML = `<span class="text"><b>Storage reads your home folder to measure it.</b> macOS will ask before it opens Desktop, Documents and Downloads. Without Full Disk Access it also hides the Trash, Mail and other apps' data, so those count as empty.</span>
         <button type="button" class="btn" data-act="privacy">Grant Full Disk Access</button><button type="button" class="btn primary" data-act="rescan">Scan</button>`;
-    } else el.innerHTML = `<span class="text">${S.stopped ? "The scan was stopped." : "Storage hasn't scanned this Mac yet."}</span><button type="button" class="btn primary" data-act="rescan">Scan</button>`;
+    } else el.innerHTML = `<span class="text">${S.stopped ? "The scan was stopped." : `Storage hasn't scanned ${esc(here())} yet.`}</span><button type="button" class="btn primary" data-act="rescan">Scan</button>`;
     return;
   }
   if (S.phase === "cleaning") {
@@ -674,7 +740,7 @@ function renderNotice() {
   const total = Math.max(un.length, S.report.unreadable_total || 0);
   const grant = S.report.full_access === false;
   el.innerHTML = `<details class="text"><summary><b>${plural(total, "folder")} couldn't be read.</b> Some folder sizes may be incomplete.${grant ? " Full Disk Access may help." : ""}</summary>
-    <ul>${un.map((path) => `<li>~/${esc(path)}</li>`).join("")}</ul>
+    <ul>${un.map((path) => `<li>${esc(disp(path))}</li>`).join("")}</ul>
     ${total > un.length ? `<span>${plural(total - un.length, "more folder")} not shown</span>` : ""}</details>
     ${grant ? '<button type="button" class="btn small" data-act="privacy">Grant Full Disk Access</button>' : ""}
     <button type="button" class="x" data-act="hideaccess" aria-label="Hide this note" title="Hide">×</button>`;
@@ -719,6 +785,7 @@ function entryName(e, nested) {
 function entryMeta(e, nested) {
   const bits = [];
   if (e.failed) bits.push("couldn't be cleared; scan again for its size");
+  if (e.cleared) bits.push(`back since you cleared it ${ago(now() - e.cleared.at)}${e.cleared.times > 1 ? ` (${e.cleared.times} times so far)` : ""}`);
   if (nested) bits.push(recOf(e).title);
   else if (e.parent) bits.push("in a worktree");
   if (e.idle_days != null && e.idle_days >= 3) bits.push(idleText(e.idle_days));
@@ -743,6 +810,7 @@ function wtChips(e) {
   if (inUse(e)) chips.push(["blue", "in use"]);
   if (w.locked) chips.push(["amber", "locked"]);
   if (w.partial) chips.push(["amber", "can't be checked"]);
+  else if (w.away) chips.push(["amber", "repo not connected"]);
   else if (w.unknown) chips.push(["amber", "not checked"]);
   else if (w.orphaned) chips.push(["amber", "orphaned"]);
   else {
@@ -760,6 +828,7 @@ function wtNotes(e) {
   const notes = [];
   const warn = (t) => notes.push(`<span class="warn">${t}</span>`);
   if (w.partial) warn("Part of this worktree's uncommitted or ignored data is unreadable, or there is too much of it to look through, so Storage can't tell whether it changes between a scan and a cleanup. It won't remove this one; if you want it gone, remove it yourself.");
+  else if (w.away) warn(`Its repository is on “${esc(w.away)}”, which isn't connected, so git can't say what's uncommitted. Connect the drive and scan again.`);
   else if (w.unknown) warn("git couldn't inspect this worktree, so Storage doesn't know whether it holds uncommitted work. Look before you remove it.");
   else if (w.orphaned) warn("Its repository has no record of it any more (the repo was moved or deleted, or the worktree was pruned), so git can't say what's uncommitted. Storage hasn't checked its contents.");
   if (w.locked) warn("Locked with <code>git worktree lock</code>: someone asked for it to be kept.");
@@ -886,7 +955,7 @@ function renderRecs() {
           : r.entries.some((e) => e.cmd) ? `Runs ${esc(r.entries.find((e) => e.cmd).cmd[0])} for each item.` : "";
         const held = r.entries.filter((e) => !autoOk(e));
         const why = esc([...new Set(held.map(heldWhy))].join(", "));
-        const skip = !held.length ? ""
+        const skip = !held.length || r.entries.every(declined) ? ""
           : held.length < r.entries.length
             ? `<p class="muted">Ticking the group leaves out ${plural(held.length, "item")} (${why}). Tick ${held.length === 1 ? "it" : "them"} here to include ${held.length === 1 ? "it" : "them"}.</p>`
             : `<p class="muted">The group can't be ticked as a whole: ${held.length === 1 ? "its only item is" : `all ${held.length} items are`} held back (${why}). Tick ${held.length === 1 ? "it" : "one"} here if you mean it.</p>`;
@@ -895,7 +964,7 @@ function renderRecs() {
           <div class="row">
             <input type="checkbox" data-rec="${r.rec.id}" aria-label="Select ${esc(r.rec.title)}">
             ${glyph(r.rec.cat)}
-            <div><div class="ti">${esc(r.rec.title)}${count}</div><div class="hi">${esc(r.rec.hint)}</div></div>
+            <div><div class="ti">${esc(r.rec.title)}${count}</div><div class="hi">${esc(S.drive && r.rec.id === "trash" ? trashPath() : r.rec.hint)}</div></div>
             <span></span>
             <div class="sz num">${r.rec.approx ? "<small>up to </small>" : ""}${fmt(r.total)}</div>
             <button type="button" class="chev" aria-expanded="${open}" aria-label="Details for ${esc(r.rec.title)}">${CHEV}</button>
@@ -926,14 +995,15 @@ function syncChecks() {
     // Nothing in the group may be swept up: the box has nothing to stand for.
     if (!es.length) {
       box.disabled = true;
-      box.title = "Everything here is in use, held back, kept or recently used. Open the group to tick items one by one.";
+      const all = [...S.entries.values()].filter((e) => e.rec === box.dataset.rec);
+      box.title = all.length && all.every(declined) ? declined(all[0]) : "Everything here is in use, held back, kept or recently used. Open the group to tick items one by one.";
     }
   }
   for (const box of document.querySelectorAll("input[data-key]")) {
     const e = S.entries.get(box.dataset.key);
     box.checked = S.sel.has(box.dataset.key) || !!(e && e.parent && S.sel.has(e.parent));
-    box.disabled = !!(e && e.parent && S.sel.has(e.parent)) || uncheckable(e);
-    if (uncheckable(e)) box.title = "Storage can't check this worktree for changes, so it won't remove it.";
+    box.disabled = !!(e && e.parent && S.sel.has(e.parent)) || !!declined(e);
+    if (declined(e)) box.title = declined(e);
   }
   const eff = effective(S.sel);
   const on = eff.length > 0 && S.phase === "ready";
@@ -967,12 +1037,15 @@ function renderAll() {
   renderSuggest();
   renderPanels();
   DockerPanel.render();
+  renderDrives();
   if (DockerPanel.busy()) $("#rescan").disabled = true;
 }
 
 /* ---------- confirm & clean ---------- */
 
 let pendingKeys = null;
+
+const usedByProgram = (e) => !!e.hold && e.hold.startsWith("in use by ");
 
 /* The last look before anything goes: every item by name under the way it leaves, and every risk
    Storage knows about with the items it applies to. */
@@ -996,9 +1069,10 @@ function confirmClear(keys) {
   warn(wts.filter((e) => e.worktree.locked), (l) => `${plural(l.length, "worktree")} ${is(l, "is", "are")} locked with git worktree lock (${names(l)}).`);
   warn(es.filter(inUse), (l) => `${plural(l.length, "item")} ${is(l, "is", "are")} in a worktree that's in use (${names(l)}). An agent may still be working there.`);
   warn(es.filter((e) => e.hold === "app is running"), (l) => `${plural(l.length, "cache")} ${is(l, "belongs to an app that is", "belong to apps that are")} running (${names(l)}). Quit ${is(l, "it", "them")} first, or ${is(l, "it", "they")} may misbehave until restarted.`);
+  warn(es.filter(usedByProgram), (l) => `${plural(l.length, "item")} ${is(l, "is", "are")} being used by a program that's running now (${l.slice(0, 3).map((e) => `${entryTitle(e)}: ${e.hold.replace("in use by ", "")}`).join(", ")}${l.length > 3 ? ` and ${l.length - 3} more` : ""}). It may break, and write most of it straight back.`);
   warn(es.filter((e) => e.hold === "default version"), (l) => `${names(l)}: ${is(l, "this is the default version", "these are the default versions")}. Removing ${is(l, "it", "them")} can break your shell or the tools installed under ${is(l, "it", "them")}.`);
   warn(es.filter((e) => e.hold === "booted"), (l) => `${plural(l.length, "simulator")} ${is(l, "is", "are")} booted (${names(l)}) and won't be deleted until shut down.`);
-  warn(es.filter((e) => e.hold && !["app is running", "default version", "booted"].includes(e.hold)), (l) => `${names(l)}: ${l[0].hold}.`);
+  warn(es.filter((e) => e.hold && !usedByProgram(e) && !["app is running", "default version", "booted"].includes(e.hold)), (l) => `${names(l)}: ${l[0].hold}.`);
   warn(es.filter((e) => S.keep.has(e.key)), (l) => `You asked to keep ${names(l)}.`);
   warn(by.command, (l) => `${plural(l.length, "item")} ${is(l, "is", "are")} removed by ${is(l, "its", "their")} own tool and can't be put back (${names(l)}).`);
   warn(by.empty, () => trashLocked()
@@ -1018,7 +1092,7 @@ function confirmClear(keys) {
   $("#confirmSize").textContent = fmt(sum(es));
   $("#confirmWarn").innerHTML = warns.map((w) => `<p class="cf-warn">${esc(w)}</p>`).join("");
   $("#confirmBody").innerHTML =
-    section("Emptied", trashLocked() ? "what Storage moved to the Trash, for good" : "everything in the Trash, for good", by.empty)
+    section("Emptied", trashLocked() ? "what Storage moved to the Trash, for good" : `everything in the Trash${S.drive ? " on " + esc(here()) : ""}, for good`, by.empty)
     + section("Removed by their own tool", "for good", by.command)
     + section("Deleted", "right away; your tools rebuild these", by.delete)
     + section("Moved to the Trash", "put back from the Trash until you empty it", by.trash);
@@ -1047,11 +1121,11 @@ function removeEntry(e, method) {
     S.cats[e.cat] = Math.max(0, (S.cats[e.cat] || 0) - e.size);
     treeAdjust(e.path, -e.size);
     if (method === "trash") {
-      treeAdjust(".Trash", e.size);
+      treeAdjust(trashPath(), e.size);
       S.cats.trash = (S.cats.trash || 0) + e.size;
-      const t = S.entries.get("trash|.Trash");
+      const t = S.entries.get(trashKey());
       if (t) t.size += e.size;
-      else S.entries.set("trash|.Trash", { key: "trash|.Trash", rec: "trash", path: ".Trash", size: e.size, cat: "trash" });
+      else S.entries.set(trashKey(), { key: trashKey(), rec: "trash", path: trashPath(), size: e.size, cat: "trash" });
     } else {
       S.freed += e.size;
     }
@@ -1067,11 +1141,7 @@ async function runClean(keys) {
   DockerPanel.invalidate();
   Object.assign(S, { phase: "cleaning", result: null, showIssues: false, hover: null, done: 0, todo: keys.length, stopping: false });
   renderAll();
-  const res = { deleted: 0, trashed: 0, docker: false, errors: [], stopped: false, gained: null };
-  let before = null;
-  try {
-    before = (await invoke("disk")).free;
-  } catch (_) { /* the gain just isn't reported */ }
+  const res = { deleted: 0, trashed: 0, gone: 0, errors: [], stopped: false, available: null, gained: 0, held: 0, snapshots: 0 };
   const ch = new TAURI.core.Channel();
   ch.onmessage = (ev) => {
     const e = S.entries.get(ev.key);
@@ -1081,7 +1151,7 @@ async function runClean(keys) {
       bar.spawn(e.cat, ...edgeOf(e.cat), 10);
     } else if (ev.kind === "done") {
       if (ev.method === "trash") res.trashed += e.size;
-      else if (e.rec === "docker") res.docker = true;
+      else if (ev.method === "gone") res.gone++;
       else res.deleted += e.size;
       S.done++;
       removeEntry(e, ev.method);
@@ -1095,16 +1165,16 @@ async function runClean(keys) {
     renderSuggest();
   };
   try {
-    const summary = await invoke("clean", { keys, onProgress: ch });
+    const summary = await invoke("clean", { drive: driveId(), keys, onProgress: ch });
     res.stopped = !!summary.stopped && S.done < S.todo;
     // From here the numbers are the system's, not sums of what was cleared: hard links, clones
     // and snapshots all make the two differ.
     if (summary.disk && summary.disk.total) {
-      if (before != null) res.gained = summary.disk.free - before;
-      S.disk = summary.disk;
-      S.usedAtScan = S.disk.total - S.disk.free;
-      S.freed = 0;
-      S.system = Math.max(0, S.usedAtScan - Object.values(S.cats).reduce((a, b) => a + b, 0));
+      setDisk(summary.disk);
+      res.available = availableOn(summary.disk);
+      res.gained = res.available - availableOn(summary.before);
+      res.held = summary.disk.held - summary.before.held;
+      res.snapshots = summary.snapshots;
     }
   } catch (err) {
     res.errors.push({ name: "Cleanup", error: String(err) });
@@ -1113,6 +1183,16 @@ async function runClean(keys) {
   rememberNow();
   Object.assign(S, { current: null, phase: "ready", result: res, sugIdx: 0 });
   renderAll();
+}
+
+/** The figures move on their own: snapshots expire, caches fill up again. */
+async function refreshDisk() {
+  const drive = driveId();
+  if (S.phase !== "ready") return;
+  const disk = await invoke("disk", { drive }).catch(() => null);
+  if (!disk || !disk.total || S.phase !== "ready" || drive !== driveId()) return;
+  setDisk(disk);
+  renderLive();
 }
 
 function edgeOf(id) {
@@ -1126,12 +1206,9 @@ const CANCELLED = "cancelled"; // what the backend's `scan` fails with after `ca
 
 function applyReport(r) {
   S.report = r;
-  S.disk = r.disk;
   S.cats = { ...r.cats };
   S.scanned = r.scanned;
-  S.freed = 0;
-  S.usedAtScan = r.disk.total - r.disk.free;
-  S.system = Math.max(0, S.usedAtScan - r.scanned);
+  setDisk(r.disk);
   S.recs = new Map(r.recs.map((x) => [x.id, x]));
   S.entries = new Map(r.entries.map((e) => [e.key, e]));
   // A new report is a new thing to review: nothing ticked under the old one carries over, whether
@@ -1149,7 +1226,10 @@ async function scan() {
   if (isBusy()) return;
   DockerPanel.invalidate();
   const had = !!S.report;
-  pref(STARTED_KEY, "1");
+  if (!S.drive) {
+    pref(STARTED_KEY, "1");
+    S.rescanSoon = false;
+  }
   Object.assign(S, { phase: "scanning", intro: false, error: "", result: null, showIssues: false, hover: null, progress: 0, files: 0, scanPath: "", stopped: false });
   S.live = !had && !S.last;
   // At launch the last scan's list is shown, dimmed and inert, until this scan replaces it.
@@ -1162,10 +1242,10 @@ async function scan() {
   }
   renderAll();
   try {
-    S.disk = await invoke("disk");
+    const disk = await invoke("disk", { drive: driveId() });
     // The headline is what the system says is used, from the first moment. Only the bar fills in.
-    S.usedAtScan = S.disk.total - S.disk.free;
-    if (!had && S.last) S.system = Math.max(0, S.usedAtScan - Object.values(S.cats).reduce((a, b) => a + b, 0));
+    if (!had && S.last) setDisk(disk);
+    else Object.assign(S, { disk, usedAtScan: usedOn(disk), freed: 0 });
   } catch (_) { /* shown once the scan returns */ }
   renderLive();
   const expected = (S.report || S.last || {}).files || 0;
@@ -1189,7 +1269,7 @@ async function scan() {
     renderLive();
   };
   try {
-    applyReport(await invoke("scan", { onProgress: ch }));
+    applyReport(await invoke("scan", { drive: driveId(), onProgress: ch }));
     S.phase = "ready";
   } catch (err) {
     if (String(err) === CANCELLED) {
@@ -1208,6 +1288,79 @@ async function scan() {
   S.live = false;
   S.progress = 0;
   renderAll();
+  if (S.phase === "error" && S.drive) refreshDrives(); // it may have been unplugged
+  scanIfDue();
+}
+
+/** Full Disk Access arrived while something else was on: scan for what it opened up once that's done. */
+function scanIfDue() {
+  if (S.rescanSoon && !S.drive && !S.result && !isBusy() && !$("#confirm").open && !$("#dockerConfirm").open) scan();
+}
+
+/* ---------- drives ---------- */
+
+function renderDrives() {
+  const el = $("#drives");
+  el.hidden = !S.drives.length && !S.drive;
+  const chip = (d) => {
+    const on = driveId(d) === driveId();
+    // The one on screen agrees with the figure under it, not with the last look at all of them.
+    const free = d ? `<span class="num">${fmt(availableOn(on && S.disk.total ? S.disk : d.disk))} available</span>` : "";
+    return `<button type="button" class="drive" data-drive="${d ? esc(d.id) : ""}" aria-pressed="${on}"${isBusy() && !on ? " disabled" : ""}>${glyph(d ? "drive" : "mac")}<span class="dn">${d ? esc(d.name) : "This Mac"}</span>${free}</button>`;
+  };
+  const html = el.hidden ? "" : [null, ...S.drives].map(chip).join("");
+  if (el.dataset.html === html) return; // rebuilding it would drop keyboard focus
+  el.dataset.html = html;
+  const focused = el.contains(document.activeElement) ? document.activeElement.dataset.drive : null;
+  el.innerHTML = html;
+  if (focused != null) el.querySelector(`[data-drive="${CSS.escape(focused)}"]`)?.focus();
+}
+
+/** Shows an external drive, or the Mac (`null`). What was on screen is kept for coming back to. */
+function showDrive(drive) {
+  if (isBusy() || driveId(drive) === driveId()) return;
+  const blank = results();
+  const kept = Object.fromEntries(Object.keys(blank).map((k) => [k, S[k]]));
+  S.stash.set(driveId(), { ...kept, map: { root: EX.root, view: EX.view, byPath: EX.byPath } });
+  const { map, ...next } = S.stash.get(driveId(drive)) || blank;
+  Object.assign(S, next, { drive, hover: null, flash: "" });
+  Object.assign(EX, map || { root: null, view: null, byPath: new Map() });
+  if (!S.last) S.last = loadLast();
+  if (drive && !S.disk.total) Object.assign(S, { disk: drive.disk, usedAtScan: usedOn(drive.disk), freed: 0 });
+  bar.shownUsed = usedNow(); // another disk's figure, not this one changing: nothing to count through
+  $("#filter").value = S.filter;
+  // Docker Desktop is about the Mac, wherever its disk image is.
+  $('.tabs [data-tab="docker"]').hidden = !!drive;
+  if (drive && S.tab === "docker") setTab("clean");
+  renderAll();
+  if (drive && !S.report && S.phase === "idle" && !S.stopped) scan();
+  else scanIfDue();
+}
+
+/** Looks for drives that were connected or taken away since. */
+async function refreshDrives() {
+  const list = await invoke("drives").catch(() => null);
+  if (!list) return;
+  S.drives = list;
+  const there = (id) => list.some((d) => d.id === id);
+  for (const id of [...S.stash.keys()]) if (id && !there(id)) S.stash.delete(id);
+  if (S.drive && !there(S.drive.id) && !isBusy()) {
+    const gone = S.drive;
+    if ($("#confirm").open) $("#confirm").close("");
+    showDrive(null);
+    S.stash.delete(gone.id);
+    flash(`“${gone.name}” was disconnected.`);
+  }
+  renderDrives();
+}
+
+function flash(text) {
+  S.flash = text;
+  renderStatus();
+  setTimeout(() => {
+    if (S.flash === text) S.flash = "";
+    renderStatus();
+  }, 8000);
 }
 
 /* ---------- explorer (drill-down) ---------- */
@@ -1224,7 +1377,7 @@ function indexTree(root) {
   (function walk(n, parent) {
     n.parent = parent;
     // Root folders carry their path; deeper ones are built from names. Aggregates and virtual nodes have none.
-    n.path = !parent ? null : n.o || n.x ? null : n.p != null ? n.p : parent.path == null ? null : parent.path === "" ? n.n : parent.path + "/" + n.n;
+    n.path = n.p != null ? n.p : !parent || n.o || n.x ? null : parent.path == null ? null : parent.path === "" ? n.n : parent.path + "/" + n.n;
     if (n.path != null) EX.byPath.set(n.path, n);
     for (const k of n.c || []) walk(k, n);
   })(root, null);
@@ -1328,7 +1481,7 @@ function coveringEntry(path, byPath) {
 
 function tileHTML(node, r, level, nest, cov) {
   const name = esc(nodeLabel(node));
-  const box = cov && cov.exact && !uncheckable(cov.entry) && S.phase === "ready" && r.w >= 70 && r.h >= 40
+  const box = cov && cov.exact && !declined(cov.entry) && S.phase === "ready" && r.w >= 70 && r.h >= 40
     ? `<input type="checkbox" class="tchk" data-key="${esc(cov.entry.key)}" aria-label="Select ${name} for cleanup"${S.sel.has(cov.entry.key) ? " checked" : ""}>`
     : "";
   if (nest) return `<div class="th"><span class="tn">${name}</span><span class="ts num">${fmt(node.s)}</span>${box}</div>`;
@@ -1399,7 +1552,7 @@ function renderExplorer() {
     kids.forEach((k, i) => drawTile(tm, k, inset(rects[i], 3), 0, EX.entries));
   }
   $("#mapNote").textContent = unmapped.length
-    ? `Not on the map: ${fmt(unmapped.reduce((a, k) => a + k.s, 0))} of macOS, other apps' data and anything Storage can't read.`
+    ? `Not on the map: ${fmt(unmapped.reduce((a, k) => a + k.s, 0))} of ${S.drive ? "other volumes on the disk, what macOS keeps on the drive" : "macOS, other apps' data"} and anything Storage can't read.`
     : "";
   const chain = [];
   for (let n = EX.view; n; n = n.parent) chain.unshift(n);
@@ -1466,7 +1619,7 @@ function wireExplorer() {
   $(".tabs").addEventListener("keydown", (ev) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(ev.key)) return;
     ev.preventDefault();
-    const tabs = [...document.querySelectorAll(".tabs button")].map((b) => b.dataset.tab);
+    const tabs = [...document.querySelectorAll(".tabs button:not([hidden])")].map((b) => b.dataset.tab);
     const index = tabs.indexOf(S.tab);
     setTab(ev.key === "Home" ? tabs[0] : ev.key === "End" ? tabs[tabs.length - 1] : tabs[(index + (ev.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length]);
     $(`.tabs button[data-tab="${S.tab}"]`).focus();
@@ -1550,7 +1703,7 @@ function stop() {
 }
 
 function toggle(keys, on) {
-  for (const k of keys) on && !uncheckable(S.entries.get(k)) ? S.sel.add(k) : S.sel.delete(k);
+  for (const k of keys) on && !declined(S.entries.get(k)) ? S.sel.add(k) : S.sel.delete(k);
   syncChecks();
   renderExplorer();
 }
@@ -1589,8 +1742,10 @@ function wire() {
     else if (act === "rescan") return scan();
     else if (act === "stop") return stop();
     else if (act === "issues") S.showIssues = !S.showIssues;
-    else if (act === "dismiss") S.result = null;
-    else if (act === "emptytrash") return confirmClear(["trash|.Trash"]);
+    else if (act === "dismiss") {
+      S.result = null;
+      scanIfDue();
+    } else if (act === "emptytrash") return confirmClear([trashKey()]);
     else if (act === "log") return void invoke("reveal_log").catch(() => {});
     else if (act === "privacy") return; // the document handler opens Settings
     renderSuggest();
@@ -1653,11 +1808,11 @@ function wire() {
     const reveal = ev.target.closest("[data-reveal]");
     if (reveal) {
       ev.preventDefault();
-      invoke("reveal", { key: reveal.dataset.reveal }).catch(() => {});
+      invoke("reveal", { drive: driveId(), key: reveal.dataset.reveal }).catch(() => {});
       return;
     }
     if (ev.target.closest('[data-act="privacy"]')) {
-      // Opens the pane in System Settings with a panel beside it to drag Storage into the list.
+      // Opens System Settings with a panel beside it that helps to add Storage.
       invoke("grant_access").catch(() => {});
       return;
     }
@@ -1687,7 +1842,18 @@ function wire() {
     const keys = pendingKeys;
     pendingKeys = null;
     if ($("#confirm").returnValue === "ok" && keys) runClean(keys);
+    else scanIfDue();
   });
+
+  $("#drives").addEventListener("click", (ev) => {
+    const b = ev.target.closest("[data-drive]");
+    if (b) showDrive(S.drives.find((d) => d.id === b.dataset.drive) || null);
+  });
+  window.addEventListener("focus", () => {
+    refreshDrives();
+    refreshDisk();
+  });
+  setInterval(() => { if (!document.hidden) refreshDrives(); }, 5000);
 
   document.addEventListener("keydown", (ev) => {
     const cmd = ev.metaKey || ev.ctrlKey;
@@ -1733,18 +1899,19 @@ async function start() {
   wire();
   DockerPanel.init();
   // Full Disk Access was just granted from the helper panel: scan again so the totals include
-  // what macOS was hiding. Not in the middle of something, or with the confirm dialog open.
+  // what macOS was hiding. In the middle of something, or with a dialog open, that waits.
   TAURI.event.listen("full-disk-access", () => {
-    if (!isBusy() && !$("#confirm").open && !$("#dockerConfirm").open) scan();
+    S.rescanSoon = true;
+    scanIfDue();
   }).catch(() => {});
   wireExplorer();
   const ask = (cmd, fallback) => invoke(cmd).catch(() => fallback);
   S.recs = new Map(((await ask("recs", [])) || []).map((x) => [x.id, x]));
+  refreshDrives();
   // The first launch explains itself before scanning if macOS is going to hide things; after that, straight in.
   if (!pref(STARTED_KEY) && !(await ask("full_disk_access", true))) {
     S.intro = true;
-    S.disk = await ask("disk", S.disk);
-    S.usedAtScan = S.disk.total - S.disk.free;
+    setDisk(await ask("disk", S.disk));
     renderAll();
   } else {
     scan();
