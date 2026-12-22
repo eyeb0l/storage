@@ -21,7 +21,7 @@ def main():
     parser.add_argument("--fs", choices=["APFS", "ExFAT"], default="APFS", help="File system of the drive")
     parser.add_argument("--width", type=int, default=920)
     parser.add_argument("--height", type=int, default=900)
-    parser.add_argument("--visual-state", choices=["mac", "drive", "explore", "result"], default="drive")
+    parser.add_argument("--visual-state", choices=["mac", "access", "drive", "explore", "result"], default="drive")
     parser.add_argument("--snapshot", type=Path, help="Save a PNG of the window in that state")
     args = parser.parse_args()
     base = Path(tempfile.mkdtemp(prefix="storage-drive-ui-")).resolve()

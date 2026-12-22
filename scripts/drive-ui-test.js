@@ -50,6 +50,25 @@
     const cache = entry("yarn");
     assert(cache.cleared && cache.cleared.times === 2 && entryMeta(cache).includes("2 times"), "The log says what came back since it was cleared");
     await capture("mac");
+    // With the note about unreadable folders hidden, this line is all that leads back to it.
+    const real = [S.report, S.disk, S.hideAccess];
+    S.report = { ...S.report, files: 1131836, seconds: 18, unreadable: ["Library/Mail"], unreadable_total: 660, full_access: false };
+    S.disk = { ...S.disk, held: 27.7e9 };
+    S.hideAccess = true;
+    renderStatus();
+    const link = () => $('#status [data-act="showaccess"]');
+    const inView = () => link().getBoundingClientRect().right <= $("#status").getBoundingClientRect().right;
+    assert(link().textContent === "No Full Disk Access" && link().title.includes("660 folders") && inView(), "Missing access is said, and never cut off");
+    await capture("access");
+    link().click();
+    assert(!$("#notice").hidden && $('#notice [data-act="privacy"]') && !link(), "It leads to the note that helps to grant it");
+    S.report.full_access = true;
+    S.hideAccess = true;
+    renderStatus();
+    assert(link().textContent === "660 unreadable folders" && inView(), "With access, only the folders are mentioned");
+    [S.report, S.disk, S.hideAccess] = real;
+    renderNotice();
+    renderStatus();
     open("yarn");
     box(cache).click();
     assert(S.sel.size === 1, "Something is selected on the Mac");

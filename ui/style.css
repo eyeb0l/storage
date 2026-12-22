@@ -83,6 +83,7 @@ button { font: inherit; color: inherit; }
 .status > * { flex: none; }
 .status .path { font: 13.5px var(--mono); color: var(--muted); overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
 .status .desc { color: var(--muted); overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
+.status .files { overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
 .status .ok { color: var(--safe); display: inline-flex; }
 .status .warn { color: var(--review); }
 .status .err { color: var(--danger); white-space: normal; }
@@ -140,6 +141,7 @@ button { font: inherit; color: inherit; }
 .notice .x { flex: none; width: 26px; height: 26px; border: 0; border-radius: 7px; background: none; color: var(--muted); font-size: 17px; line-height: 1; cursor: pointer; }
 .notice .x:hover { background: var(--hover); color: var(--ink); }
 .status .linkbtn { color: var(--faint); font-size: 14px; }
+.status .linkbtn.warn { color: var(--review); }
 .status .linkbtn:hover { color: var(--ink-2); }
 
 .spinner { width: 16px; height: 16px; position: relative; flex: none; }

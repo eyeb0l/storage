@@ -546,8 +546,12 @@ function renderStatus() {
   } else if (S.report) {
     const un = S.report.unreadable.length;
     const total = Math.max(un, S.report.unreadable_total || 0);
-    const hidden = un && S.hideAccess ? `<span class="dim">·</span><button type="button" class="linkbtn" data-act="showaccess">${total.toLocaleString()} unreadable ${total === 1 ? "folder" : "folders"}</button>` : "";
-    html = `${availableHTML(Math.max(0, S.disk.total - usedNow()))}<span class="dim num">· ${plural(S.report.files, "file")} scanned in ${Math.max(1, Math.round(S.report.seconds))} s</span>${hidden}`;
+    // The way back to the hidden note. It says when access is missing: a count alone looks like there's nothing to do.
+    const [text, cls] = S.report.full_access === false
+      ? ["No Full Disk Access", " warn"]
+      : [`${total.toLocaleString()} unreadable ${total === 1 ? "folder" : "folders"}`, ""];
+    const hidden = un && S.hideAccess ? `<span class="dim">·</span><button type="button" class="linkbtn${cls}" data-act="showaccess" title="${plural(total, "folder")} couldn't be read">${text}</button>` : "";
+    html = `${availableHTML(Math.max(0, S.disk.total - usedNow()))}<span class="dim num files">· ${plural(S.report.files, "file")} scanned in ${Math.max(1, Math.round(S.report.seconds))} s</span>${hidden}`;
   } else {
     html = S.disk.total ? availableHTML(availableOn(S.disk)) : "";
   }
