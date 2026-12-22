@@ -1101,3 +1101,97 @@ fn everything_offered_can_be_cleared_when_nothing_has_changed() {
     }
     assert!(h.0.join(".claude/projects/-Users-x-app/memory/MEMORY.md").exists());
 }
+
+/// A folder in Downloads that is still in use isn't offered itself, but what is in it can be.
+#[test]
+fn projects_inside_a_recent_download_are_still_found() {
+    let h = TempHome::new("downloads-project");
+    h.file("Downloads/sample-app/package.json", b"{}");
+    h.big("Downloads/sample-app/node_modules/pkg/index.js");
+    h.file("Downloads/course/part1/setup.dmg", &vec![1; 21_000_000]);
+    let r = scan(&h.0);
+    entry(&r, "node_modules", "Downloads/sample-app/node_modules");
+    entry(&r, "installers", "Downloads/course/part1/setup.dmg");
+    assert!(!r.entries.iter().any(|e| e.rec == "downloads"), "nothing here is old");
+
+    // Untouched for months, the folder is the entry and what is in it goes with it.
+    for f in ["node_modules/pkg/index.js", "node_modules/pkg", "node_modules", "package.json", ""] {
+        h.age(format!("Downloads/sample-app/{f}").trim_end_matches('/'), 200);
+    }
+    h.file("Downloads/sample-app/data.bin", &vec![1; 6_000_000]);
+    h.age("Downloads/sample-app/data.bin", 200);
+    h.age("Downloads/sample-app", 200);
+    let r = scan(&h.0);
+    entry(&r, "downloads", "Downloads/sample-app");
+    assert!(!r.entries.iter().any(|e| e.rec == "node_modules"), "never both: they would overlap");
+}
+
+/// Clearing a cache a program is running from breaks the program, and it writes it all back.
+#[test]
+fn a_cache_a_program_runs_from_is_held_back() {
+    let h = TempHome::new("running-from");
+    let npx = |hash: &str, package: &str| {
+        h.file(
+            &format!(".npm/_npx/{hash}/package.json"),
+            format!(r#"{{"dependencies":{{"{package}":"^1.0.0"}}}}"#).as_bytes(),
+        );
+        h.big(&format!(".npm/_npx/{hash}/node_modules/{package}/index.js"));
+    };
+    npx("aaaa", "live-server");
+    npx("bbbb", "one-off");
+    let tool = h.0.join(".npm/_npx/aaaa/node_modules/live-server/run.sh");
+    fs::write(&tool, "sleep 30\n").unwrap();
+    // Started through a shell that exits, so it isn't a child of this process.
+    let start = || {
+        let out = Command::new("/bin/sh").arg("-c").arg("/bin/sh \"$0\" >/dev/null 2>&1 & echo $!").arg(&tool).output();
+        String::from_utf8_lossy(&out.unwrap().stdout).trim().to_owned()
+    };
+    let stop = |pid: &str| drop(Command::new("kill").arg(pid).status());
+
+    let pid = start();
+    let r = scan(&h.0);
+    let (live, idle) = (entry(&r, "npm", ".npm/_npx/aaaa"), entry(&r, "npm", ".npm/_npx/bbbb"));
+    assert!(live.hold.as_deref().is_some_and(|w| w.starts_with("in use by")), "{live:?}");
+    assert_eq!(live.label.as_deref(), Some("npx: live-server"));
+    assert!(idle.hold.is_none(), "{idle:?}");
+    stop(&pid);
+
+    // Free to go when it was scanned, and running by the time it is cleared.
+    let r = scan(&h.0);
+    let live = entry(&r, "npm", ".npm/_npx/aaaa");
+    assert!(live.hold.is_none(), "{live:?}");
+    let pid = start();
+    let err = clean::clean(&h.0, live);
+    stop(&pid);
+    assert!(err.as_ref().is_err_and(|e| e.contains("running from it")), "{err:?}");
+    assert!(tool.exists());
+    assert_eq!(clean::clean(&h.0, idle).unwrap(), clean::Method::Delete);
+}
+
+/// Something that went by itself between the scan and the cleanup wasn't cleared by Storage.
+#[test]
+fn what_is_already_gone_is_not_reported_as_cleared() {
+    let h = fixture();
+    let r = scan(&h.0);
+    fs::remove_dir_all(h.0.join("Developer/rs/target")).unwrap();
+    fs::remove_dir_all(h.0.join("Library/Caches/SomeApp")).unwrap();
+    for (rec, path) in [("build", "Developer/rs/target"), ("appcaches", "Library/Caches/SomeApp")] {
+        let how = clean::clean_with(&h.0, entry(&r, rec, path), &trash_in(&h.0)).unwrap();
+        assert_eq!(format!("{how:?}"), "Gone", "{path}");
+    }
+}
+
+/// A repository on an unplugged drive isn't a repository that has been deleted.
+#[test]
+fn a_worktree_whose_repository_is_on_an_absent_drive_says_so() {
+    let h = TempHome::new("away");
+    h.file(".t3/worktrees/app/wt/.git", b"gitdir: /Volumes/No Such Drive/app/.git/worktrees/wt\n");
+    h.big(".t3/worktrees/app/wt/file.bin");
+    let r = scan(&h.0);
+    let wt = entry(&r, "worktrees", ".t3/worktrees/app/wt");
+    let info = wt.worktree.as_ref().unwrap();
+    assert!(!info.orphaned && info.unknown, "{info:?}");
+    let err = clean::clean_with(&h.0, wt, &trash_in(&h.0)).unwrap_err();
+    assert!(err.contains("No Such Drive"), "{err}");
+    assert!(h.0.join(".t3/worktrees/app/wt/file.bin").exists());
+}

@@ -2,9 +2,10 @@
 //!
 //! The UI never passes paths to act on. `clean` takes entry keys from the last scan, and the
 //! backend looks the entries up itself, so the webview can't ask for anything a scan didn't find.
+//! External drives are named by id the same way, from the list of connected ones.
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +17,7 @@ use storage_core::docker::{
     session::{ReviewView, Session as DockerSession, SnapshotView},
 };
 use storage_core::sys::{self, Disk};
-use storage_core::{Cat, Entry, Progress, Report, Scanner, rules};
+use storage_core::{Cat, Entry, Progress, Report, Scanner, Volume, history, rules, volumes};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
@@ -26,7 +27,8 @@ mod snapshot;
 
 #[derive(Default)]
 struct AppState {
-    report: Mutex<Option<Report>>,
+    /// The last report for each drive, by its id; the Mac's own is under "".
+    reports: Mutex<HashMap<String, Report>>,
     busy: Arc<AtomicBool>,
     /// The scan in progress, so it can be cancelled.
     scanner: Mutex<Option<Arc<Scanner>>>,
@@ -64,18 +66,51 @@ struct ScanEvent {
     entries: Vec<Entry>,
 }
 
+/// The external drives that are connected and can be scanned. Off the main thread, like `disk`: a drive
+/// that has stopped answering mustn't take the window with it.
+#[tauri::command(async)]
+fn drives() -> Vec<Volume> {
+    let found = volumes::list(&sys::home());
+    // A UI script brings its own drive: a disk image, mounted out of Finder's sight.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("STORAGE_UI_SCRIPT").is_some() {
+        return std::env::var_os("STORAGE_UI_DRIVE").and_then(|p| volumes::at(&PathBuf::from(p))).into_iter().collect();
+    }
+    found
+}
+
+fn drive(id: &str) -> Result<Volume, String> {
+    drives().into_iter().find(|v| v.id == id).ok_or_else(|| "That drive isn't connected any more.".into())
+}
+
+/// Scans the Mac, or an external drive.
 #[tauri::command]
-async fn scan(state: State<'_, AppState>, on_progress: Channel<ScanEvent>) -> Result<Report, String> {
+async fn scan(
+    state: State<'_, AppState>,
+    drive: Option<String>,
+    on_progress: Channel<ScanEvent>,
+) -> Result<Report, String> {
     let busy = Busy::take(&state.busy)?;
     state.docker.lock().unwrap().invalidate();
-    let scanner = Arc::new(Scanner::new(sys::home()).map_err(|e| format!("Can't read your home folder: {e}"))?);
-    #[cfg(debug_assertions)]
-    let scanner = if std::env::var_os("STORAGE_UI_SCRIPT").is_some() {
-        Arc::new(Scanner::new(sys::home()).map_err(|e| e.to_string())?.home_only())
-    } else {
+    let volume = drive.as_deref().map(self::drive).transpose()?;
+    let scanner = {
+        // Held while the scanner is made, so a Stop pressed at once waits for it and isn't lost.
+        let mut running = state.scanner.lock().unwrap();
+        let made = match volume {
+            Some(volume) => Scanner::drive(sys::home(), volume),
+            None => Scanner::new(sys::home()),
+        };
+        let scanner = made.map_err(|e| format!("Can't read your home folder: {e}"))?;
+        #[cfg(debug_assertions)]
+        let scanner = if std::env::var_os("STORAGE_UI_SCRIPT").is_some() && drive.is_none() {
+            scanner.home_only()
+        } else {
+            scanner
+        };
+        let scanner = Arc::new(scanner);
+        *running = Some(scanner.clone());
         scanner
     };
-    *state.scanner.lock().unwrap() = Some(scanner.clone());
     let worker = {
         let scanner = scanner.clone();
         tauri::async_runtime::spawn_blocking(move || scanner.run())
@@ -101,14 +136,28 @@ async fn scan(state: State<'_, AppState>, on_progress: Channel<ScanEvent>) -> Re
     ticker.0.store(true, Ordering::Release);
     let _ = ticker.1.join();
     *state.scanner.lock().unwrap() = None;
-    let report = report?;
+    let mut report = report?;
     if scanner.cancelled() {
         // The last full report stays, so what's on screen can still be acted on.
         return Err(CANCELLED.into());
     }
-    *state.report.lock().unwrap() = Some(report.clone());
+    if let Some(problem) = scanner.problem() {
+        return Err(problem);
+    }
+    note_cleared(&mut report.entries);
+    state.reports.lock().unwrap().insert(drive.unwrap_or_default(), report.clone());
     drop(busy);
     Ok(report)
+}
+
+/// Marks the entries Storage has cleared before: whatever is there now came back since.
+fn note_cleared(entries: &mut [Entry]) {
+    let log = std::fs::read(log_path()).unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let cleared = history::cleared(&log);
+    for e in entries {
+        e.cleared = e.abs.to_str().and_then(|p| cleared.get(p)).copied();
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -126,8 +175,11 @@ struct CleanSummary {
     failed: usize,
     /// Stopped early; the items that weren't reached are untouched.
     stopped: bool,
-    /// Capacity after the cleanup, as the system reports it.
+    /// Capacity on either side of the cleanup.
+    before: Disk,
     disk: Disk,
+    /// Local Time Machine snapshots, which go on holding what was deleted until they expire.
+    snapshots: usize,
 }
 
 /// Stops the scan or cleanup that's running. A cleanup finishes the item it's on first.
@@ -144,29 +196,35 @@ fn cancel(state: State<'_, AppState>) {
 #[tauri::command]
 async fn clean(
     state: State<'_, AppState>,
+    drive: Option<String>,
     keys: Vec<String>,
     on_progress: Channel<CleanEvent>,
 ) -> Result<CleanSummary, String> {
     let _busy = Busy::take(&state.busy)?;
     state.docker.lock().unwrap().invalidate();
     let wanted: HashSet<String> = keys.into_iter().collect();
-    let mut entries: Vec<Entry> = {
-        let guard = state.report.lock().unwrap();
-        let report = guard.as_ref().ok_or("Scan first.")?;
-        report
-            .entries
-            .iter()
-            // Skip anything inside a worktree that's going as a whole.
-            .filter(|e| wanted.contains(&e.key) && !e.parent.as_ref().is_some_and(|p| wanted.contains(p)))
-            .cloned()
-            .collect()
+    let drive = drive.unwrap_or_default();
+    let (volume, mut entries): (Option<Volume>, Vec<Entry>) = {
+        let guard = state.reports.lock().unwrap();
+        let report = guard.get(&drive).ok_or("Scan first.")?;
+        // Skip anything inside a worktree that's going as a whole.
+        let picked = |e: &&Entry| wanted.contains(&e.key) && !e.parent.as_ref().is_some_and(|p| wanted.contains(p));
+        (report.drive.clone(), report.entries.iter().filter(picked).cloned().collect())
     };
     clean::plan(&mut entries);
     let home = sys::home();
+    let root = volume.as_ref().map_or_else(|| home.clone(), |v| v.path.clone());
+    let trash = volume.as_ref().map_or_else(|| home.join(".Trash"), Volume::trash);
+    let before = sys::disk(&root);
+    #[cfg(debug_assertions)]
+    let scripted_trash = std::env::var_os("STORAGE_UI_SCRIPT").map(|_| trash.clone());
     let stop = state.stop_clean.clone();
     stop.store(false, Ordering::Release);
-    let (results, moved) = tauri::async_runtime::spawn_blocking(move || {
+    let (results, moved, disk, snapshots) = tauri::async_runtime::spawn_blocking(move || {
         let mut results = Vec::new();
+        let snapshots = sys::local_snapshots(&root);
+        // What is deleted but stays on the disk until those expire.
+        let mut pinned = 0;
         // Where what went to the Trash is now, for emptying it when the Trash can't be listed.
         let mut moved = Vec::new();
         for e in entries {
@@ -174,13 +232,14 @@ async fn clean(
                 break;
             }
             let _ = on_progress.send(CleanEvent::Start { key: e.key.clone() });
+            let kept = if snapshots.is_empty() { 0 } else { clean::pinned(&e) };
             // Driven by a UI script against a throwaway home (debug builds), the Trash is the one in
-            // that home: the system's would be the real user's, whatever HOME says.
+            // that home, or on its drive: the system's would be the real user's, whatever HOME says.
             #[cfg(debug_assertions)]
-            let outcome = if std::env::var_os("STORAGE_UI_SCRIPT").is_some() {
-                let trash = home.join(".Trash");
+            let outcome = if let Some(trash) = &scripted_trash {
                 let into_trash = |p: &std::path::Path| {
                     let name = p.file_name().ok_or("no name")?;
+                    std::fs::create_dir_all(trash).map_err(|e| e.to_string())?;
                     std::fs::rename(p, trash.join(name)).map_err(|e| e.to_string())
                 };
                 clean::clean_noting(&home, &e, &into_trash, &mut moved)
@@ -190,6 +249,9 @@ async fn clean(
             #[cfg(not(debug_assertions))]
             let outcome = clean::clean_noting(&home, &e, &clean::move_to_trash, &mut moved);
             log_cleanup(&e, &outcome);
+            if outcome.as_ref().is_ok_and(|method| *method != Method::Gone) {
+                pinned += kept;
+            }
             let event = match &outcome {
                 Ok(method) => CleanEvent::Done { key: e.key.clone(), method: *method },
                 Err(error) => CleanEvent::Failed { key: e.key.clone(), error: error.clone() },
@@ -197,16 +259,23 @@ async fn clean(
             let _ = on_progress.send(event);
             results.push((e, outcome));
         }
-        (results, moved)
+        let disk = sys::disk_after(&root, pinned, &snapshots);
+        (results, moved, disk, snapshots.len())
     })
     .await
     .map_err(|e| format!("Cleanup stopped unexpectedly: {e}"))?;
 
     let stopped = state.stop_clean.load(Ordering::Acquire);
-    let mut summary = CleanSummary { deleted: 0, trashed: 0, failed: 0, stopped, disk: sys::disk(&sys::home()) };
+    let mut summary = CleanSummary { deleted: 0, trashed: 0, failed: 0, stopped, before, disk, snapshots };
     let mut gone = HashSet::new();
+    // What went from inside a worktree that stays: it is that much smaller now.
+    let mut shrunk: HashMap<&str, u64> = HashMap::new();
     for (e, outcome) in &results {
+        if let (Ok(_), Some(parent)) = (outcome, &e.parent) {
+            *shrunk.entry(parent).or_default() += e.size;
+        }
         match outcome {
+            Ok(Method::Gone) => {}
             Ok(Method::Trash) => summary.trashed += e.size,
             Ok(_) => summary.deleted += e.size,
             Err(_) => {
@@ -216,12 +285,15 @@ async fn clean(
         }
         gone.insert(e.key.clone());
     }
-    if let Some(report) = state.report.lock().unwrap().as_mut() {
+    if let Some(report) = state.reports.lock().unwrap().get_mut(&drive) {
         report.entries.retain(|e| !gone.contains(&e.key) && !e.parent.as_ref().is_some_and(|p| gone.contains(p)));
+        for e in &mut report.entries {
+            e.size = e.size.saturating_sub(shrunk.get(e.key.as_str()).copied().unwrap_or(0));
+        }
         // What went to the Trash can now be emptied without a rescan. If the scan couldn't look
         // inside the Trash (no Full Disk Access), emptying it from here removes what Storage put there.
         if summary.trashed > 0 {
-            let key = rules::key("trash", ".Trash");
+            let key = rules::key("trash", &report.trash);
             match report.entries.iter_mut().find(|e| e.key == key) {
                 Some(t) => {
                     t.size += summary.trashed;
@@ -232,11 +304,12 @@ async fn clean(
                 None => report.entries.push(Entry {
                     key,
                     rec: "trash",
-                    path: ".Trash".into(),
+                    path: report.trash.clone(),
                     size: summary.trashed,
                     cat: Cat::Trash,
-                    abs: sys::home().join(".Trash"),
+                    abs: trash,
                     trashed: (!report.trash_readable).then_some(moved),
+                    drive: volume.map(Arc::new),
                     ..Default::default()
                 }),
             }
@@ -270,9 +343,12 @@ fn reveal_log() -> Result<(), String> {
     show_in_finder(log_path())
 }
 
-#[tauri::command]
-fn disk() -> Disk {
-    sys::disk(&sys::home())
+#[tauri::command(async)]
+fn disk(drive: Option<String>) -> Result<Disk, String> {
+    match drive {
+        Some(id) => self::drive(&id).map(|v| sys::disk(&v.path)),
+        None => Ok(sys::disk(&sys::home())),
+    }
 }
 
 /// The recommendation table, so entries can be listed before the first report arrives.
@@ -371,10 +447,10 @@ fn docker_discard_review(state: State<'_, AppState>, token: String) {
 
 /// Shows an entry in Finder.
 #[tauri::command]
-fn reveal(state: State<'_, AppState>, key: String) -> Result<(), String> {
+fn reveal(state: State<'_, AppState>, drive: Option<String>, key: String) -> Result<(), String> {
     let path = {
-        let guard = state.report.lock().unwrap();
-        let report = guard.as_ref().ok_or("Scan first.")?;
+        let guard = state.reports.lock().unwrap();
+        let report = guard.get(&drive.unwrap_or_default()).ok_or("Scan first.")?;
         report.entries.iter().find(|e| e.key == key).map(|e| e.abs.clone()).ok_or("Not found.")?
     };
     show_in_finder(path)
@@ -452,6 +528,7 @@ fn main() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             scan,
+            drives,
             clean,
             cancel,
             disk,

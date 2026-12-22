@@ -42,6 +42,28 @@ Storage knows how to clear to add it to your selection.
 
 ![A treemap of the home folder, coloured by category](docs/screenshots/explore.png)
 
+### External drives
+
+When an external drive is connected, it appears next to This Mac above the overview. Pick it to scan it for the
+same things: worktrees, build output, `node_modules`, package stores, installers and models. That includes
+tool folders you moved there and linked back to your home folder, and the caches in a copy of a home folder.
+Every drive keeps its own results, selection and Trash, and nothing on one is cleared unless it's still the
+drive that was scanned.
+
+Network shares and read-only drives (NTFS among them) aren't listed, and a Time Machine disk is never scanned.
+macOS asks once whether Storage may use removable volumes.
+
+## The available figure
+
+Storage counts space the way Finder does: what macOS would free by itself when it's needed is available. Most of
+that is Time Machine's local snapshots, which are taken every hour, kept for a day, and hold on to every file
+that was there when they were taken. Deleting an old cache therefore frees nothing in `df` straight away, and
+Finder can take a while to notice too. Storage measures what the snapshots hold as it deletes, so its own figure
+drops at once, and the result says how much is still waiting for them.
+
+If the figure climbs back soon after, something is filling the cache again. Storage marks what has come back
+since you last cleared it, and holds back a cache that a program is running from.
+
 ## How things are removed
 
 There are three ways out, and the list is grouped by them:
@@ -74,9 +96,10 @@ Nothing is cleared without a confirmation that names every item and every risk.
 - **Lose commits or staged work.** Before a worktree goes to the Trash, commits on a detached HEAD and
   anything staged are saved under `refs/storage/trashed/` in the repository. Branches are never touched.
 - **Sweep up things in use.** Caches of running apps, the default Rust, Node or Python version and a booted
-  simulator are held back, and worktrees touched in the last two hours are not suggested.
-- **Follow a symlink**, leave your home folder for anywhere but a few known temp and cache locations, or
-  touch a file it doesn't own.
+  simulator are held back, as is a cache a program is running from (an MCP server started with `npx`, say), and
+  worktrees touched in the last two hours are not suggested.
+- **Follow a symlink**, leave your home folder for anywhere but a few known temp and cache locations and the
+  drive you picked, or touch a file it doesn't own.
 
 Every cleared item is written to `~/Library/Logs/Storage/cleanup.log`.
 
@@ -105,6 +128,7 @@ The scanner is a plain Rust crate with no dependency on the app, and comes with 
 ```sh
 cargo run --release -p storage-core --example scan            # a summary
 cargo run --release -p storage-core --example scan -- --json  # the full report
+cargo run --release -p storage-core --example scan -- --drive /Volumes/SSD
 ```
 
 ## Development

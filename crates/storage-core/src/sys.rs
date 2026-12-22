@@ -1,31 +1,214 @@
 //! Small macOS helpers: disk capacity, running commands with a time limit.
 
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Disk {
     pub total: u64,
+    /// Blocks nothing occupies right now (what `df` calls available).
     pub free: u64,
+    /// Space something still occupies that macOS gives up by itself when it's needed: Time Machine's
+    /// local snapshots of files that have since been deleted, mostly. Finder counts it as available,
+    /// so what is really in use is `total - free - held`. See [`Pinned`] for where Finder is behind.
+    pub held: u64,
 }
 
-/// Capacity of the volume holding `path`. `free` is what's available to the user, without purgeable space.
-pub fn disk(path: &Path) -> Disk {
-    let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return Disk::default() };
-    let mut s: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is a valid NUL-terminated path and `s` is a properly sized out-parameter.
-    if unsafe { libc::statfs(c.as_ptr(), &mut s) } != 0 {
-        return Disk::default();
+impl Disk {
+    pub fn used(&self) -> u64 {
+        self.total.saturating_sub(self.free).saturating_sub(self.held)
     }
-    let bsize = s.f_bsize as u64;
-    Disk { total: s.f_blocks as u64 * bsize, free: s.f_bavail as u64 * bsize }
+}
+
+/// What cleanups in this session deleted that macOS hasn't noticed yet, by device.
+static PINNED: Mutex<BTreeMap<u64, Pinned>> = Mutex::new(BTreeMap::new());
+
+/// Capacity of the volume holding `path`.
+pub fn disk(path: &Path) -> Disk {
+    let disk = capacity(path);
+    let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) else { return disk };
+    let mut pinned = PINNED.lock().unwrap();
+    let Some(p) = pinned.get_mut(&dev) else { return disk };
+    if p.update(&disk, &local_snapshots(path)) {
+        return p.applied(disk);
+    }
+    pinned.remove(&dev);
+    disk
+}
+
+/// The system's own figures.
+fn capacity(path: &Path) -> Disk {
+    let Some(s) = statfs(path) else { return Disk::default() };
+    let (total, free) = blocks(&s);
+    // Volumes macOS keeps no such figure for (exFAT, most external drives) answer 0.
+    let held = available(path).unwrap_or(0).min(total).saturating_sub(free);
+    Disk { total, free, held }
+}
+
+/// [`disk`] just after things were deleted there, `pinned` bytes of which are still in `snapshots`.
+pub fn disk_after(path: &Path, pinned: u64, snapshots: &[String]) -> Disk {
+    settle(path);
+    if let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) {
+        let disk = capacity(path);
+        let mut all = PINNED.lock().unwrap();
+        let earlier = all.remove(&dev);
+        all.extend(Pinned::new(pinned, &disk, snapshots, earlier.as_ref()).map(|p| (dev, p)));
+    }
+    disk(path)
+}
+
+/// Waits for the free space of the volume holding `path` to be the figure after a deletion. APFS gives
+/// blocks back a moment after the call that removed them; read at once, it's the one from before.
+fn settle(path: &Path) {
+    unsafe extern "C" {
+        fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+    }
+    const SYNC_VOLUME_WAIT: libc::c_int = 2;
+    if let Ok(c) = CString::new(path.as_os_str().as_bytes()) {
+        // SAFETY: `c` is a valid NUL-terminated path.
+        unsafe { sync_volume_np(c.as_ptr(), SYNC_VOLUME_WAIT) };
+    }
+    // Big trees are still being given back after that. Something else may be writing meanwhile, so
+    // this waits for the rise to stop, not for a figure that stands still.
+    let free = || statfs(path).map_or(0, |s| blocks(&s).1);
+    let (mut last, until) = (free(), Instant::now() + Duration::from_secs(2));
+    while Instant::now() < until {
+        thread::sleep(Duration::from_millis(60));
+        let now = free();
+        if now <= last {
+            break;
+        }
+        last = now;
+    }
+}
+
+/// What was deleted but still occupies its blocks because local snapshots hold it.
+///
+/// macOS counts that as available, but only once it next asks Time Machine how much its snapshots
+/// hold, which it does at irregular intervals (twenty minutes, when this was measured). Most caches
+/// are older than the last hourly snapshot, so until then clearing them moves no figure at all: not
+/// `df`'s, nor Finder's. This stands in for the difference
+/// and hands over to macOS's own figure as that catches up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pinned {
+    bytes: u64,
+    /// [`Disk::held`] when they were deleted, and the most of `bytes` it has been seen to take in.
+    held: u64,
+    counted: u64,
+    /// The last snapshot taken before that. Once it's gone, the blocks are free.
+    snapshot: String,
+}
+
+impl Pinned {
+    /// `bytes` were just deleted, `disk` is the system's reading since, and `snapshots` the volume's.
+    /// `earlier` is what was still standing in for an earlier cleanup.
+    pub fn new(bytes: u64, disk: &Disk, snapshots: &[String], earlier: Option<&Pinned>) -> Option<Pinned> {
+        let left = earlier.map_or(0, Pinned::uncounted);
+        // One end for the two of them: that of whichever is more.
+        let snapshot = match earlier {
+            Some(earlier) if left >= bytes => &earlier.snapshot,
+            _ => snapshots.last()?,
+        };
+        let bytes = bytes + left;
+        (bytes > 0).then(|| Pinned { bytes, held: disk.held, counted: 0, snapshot: snapshot.clone() })
+    }
+
+    fn uncounted(&self) -> u64 {
+        self.bytes - self.counted
+    }
+
+    /// Whether any of it still needs standing in for, given a fresh reading of the volume.
+    pub fn update(&mut self, disk: &Disk, snapshots: &[String]) -> bool {
+        // Only ever up: the figure falling again is other snapshots expiring, not this coming back.
+        self.counted = self.counted.max(disk.held.saturating_sub(self.held)).min(self.bytes);
+        self.uncounted() > 0 && snapshots.contains(&self.snapshot)
+    }
+
+    /// The reading with what macOS hasn't counted yet added to it.
+    pub fn applied(&self, disk: Disk) -> Disk {
+        Disk { held: disk.held + self.uncounted().min(disk.used()), ..disk }
+    }
+}
+
+/// Total and free bytes.
+pub(crate) fn blocks(s: &libc::statfs) -> (u64, u64) {
+    (s.f_blocks * s.f_bsize as u64, s.f_bavail * s.f_bsize as u64)
+}
+
+pub(crate) fn statfs(path: &Path) -> Option<libc::statfs> {
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statfs is plain data, `c` is a valid NUL-terminated path and `s` a properly sized
+    // out-parameter.
+    unsafe {
+        let mut s: libc::statfs = std::mem::zeroed();
+        (libc::statfs(c.as_ptr(), &mut s) == 0).then_some(s)
+    }
+}
+
+/// What Finder shows as available on the volume holding `path`: free blocks plus what macOS would
+/// purge to make room for something the user asked for.
+fn available(path: &Path) -> Option<u64> {
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFURLVolumeAvailableCapacityForImportantUsageKey: *const c_void;
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            path: *const u8,
+            len: isize,
+            is_dir: u8,
+        ) -> *const c_void;
+        fn CFURLCopyResourcePropertyForKey(
+            url: *const c_void,
+            key: *const c_void,
+            value: *mut *const c_void,
+            error: *mut *const c_void,
+        ) -> u8;
+        fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+    const SINT64: isize = 4; // kCFNumberSInt64Type
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: the URL is made from `bytes` with its own length, the key's value is a CFNumber, and
+    // both objects follow the Create/Copy rule, so they are released here exactly once.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, 1);
+        if url.is_null() {
+            return None;
+        }
+        let mut number = std::ptr::null();
+        let key = kCFURLVolumeAvailableCapacityForImportantUsageKey;
+        let ok = CFURLCopyResourcePropertyForKey(url, key, &mut number, std::ptr::null_mut());
+        let mut value = 0i64;
+        let got = ok != 0 && !number.is_null() && CFNumberGetValue(number, SINT64, (&raw mut value).cast()) != 0;
+        if !number.is_null() {
+            CFRelease(number);
+        }
+        CFRelease(url);
+        got.then(|| u64::try_from(value).ok()).flatten()
+    }
+}
+
+/// The local snapshots of the volume holding `path`, oldest first. Time Machine takes one an hour and
+/// keeps each for a day, and until then every file in it that is deleted still occupies its blocks.
+pub fn local_snapshots(path: &Path) -> Vec<String> {
+    let mut cmd = Command::new("/usr/bin/tmutil");
+    cmd.arg("listlocalsnapshots").arg(path);
+    let out = run(cmd, Some(Duration::from_secs(5))).filter(|o| o.ok);
+    let mut names: Vec<String> = out
+        .map(|o| o.stdout.lines().filter(|l| l.starts_with("com.apple.")).map(ToOwned::to_owned).collect())
+        .unwrap_or_default();
+    names.sort_unstable(); // the date is in the name
+    names
 }
 
 pub fn home() -> PathBuf {
@@ -239,6 +422,91 @@ fn parse_cwds(list: &str, me: u32) -> Option<Vec<PathBuf>> {
     Some(procs.into_iter().filter(|p| !ours.contains(&p.0) && !ours.contains(&p.1)).map(|p| p.3).collect())
 }
 
+/// A running program: its name, and the paths it was started with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    pub name: String,
+    /// The executable, then the arguments.
+    pub args: Vec<String>,
+}
+
+impl Program {
+    /// Whether it was started from, or pointed at, the folder `dir` or something in it.
+    fn uses(&self, dir: &str) -> bool {
+        self.args.iter().any(|arg| {
+            arg.match_indices(dir).any(|(at, _)| matches!(arg.as_bytes().get(at + dir.len()), None | Some(b'/')))
+        })
+    }
+}
+
+/// The name of a program in `programs` that was started from `dir`, or given it to work in.
+/// Clearing that folder pulls the ground from under it, and it writes most of it straight back.
+pub fn running_from<'a>(programs: &'a [Program], dir: &Path) -> Option<&'a str> {
+    let dir = dir.to_str()?;
+    programs.iter().find(|p| p.uses(dir)).map(|p| p.name.as_str())
+}
+
+/// The user's running programs. Like [`process_cwds`], leaves out the commands this process started.
+/// Asked of the kernel directly, so it's cheap enough to ask again for every item of a cleanup.
+pub fn programs() -> Vec<Program> {
+    // SAFETY: with no buffer it only returns how many processes there are.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.max(0) as usize;
+    let mut pids = vec![0 as libc::pid_t; count + 64]; // room for ones started in between
+    let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: the buffer is `size` bytes long.
+    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) }.max(0) as usize;
+    pids.truncate(count);
+    let me = std::process::id();
+    let infos: Vec<libc::proc_bsdinfo> = pids.into_iter().filter_map(bsd_info).filter(|i| i.pbi_uid == uid()).collect();
+    let ours: std::collections::HashSet<u32> = infos.iter().filter(|i| i.pbi_ppid == me).map(|i| i.pbi_pid).collect();
+    infos
+        .iter()
+        .filter(|i| !ours.contains(&i.pbi_pid) && !ours.contains(&i.pbi_pgid))
+        .filter_map(|i| parse_args(&process_args(i.pbi_pid)?))
+        .collect()
+}
+
+fn bsd_info(pid: libc::pid_t) -> Option<libc::proc_bsdinfo> {
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_bsdinfo is plain data and the buffer is exactly its size.
+    unsafe {
+        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+        let got = libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size);
+        (got == size).then_some(info)
+    }
+}
+
+/// The kernel's copy of a process's arguments. `None` for one that has exited or isn't the user's.
+fn process_args(pid: u32) -> Option<Vec<u8>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut len = 0usize;
+    // SAFETY (both calls): `name` has three elements, and `len` is the size of the buffer passed.
+    unsafe {
+        if libc::sysctl(name.as_mut_ptr(), 3, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        if libc::sysctl(name.as_mut_ptr(), 3, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) != 0 {
+            return None;
+        }
+        buf.truncate(len);
+        Some(buf)
+    }
+}
+
+/// `KERN_PROCARGS2` is the argument count, the executable's path, padding, the arguments, and then
+/// the environment, which is never looked at.
+fn parse_args(raw: &[u8]) -> Option<Program> {
+    let count = u32::from_ne_bytes(raw.get(..4)?.try_into().ok()?) as usize;
+    let rest = &raw[4..];
+    let end = rest.iter().position(|b| *b == 0)?;
+    let exe = String::from_utf8_lossy(&rest[..end]).into_owned();
+    let start = end + rest[end..].iter().position(|b| *b != 0).unwrap_or(rest.len() - end);
+    let args = rest[start..].split(|b| *b == 0).take(count).map(|a| String::from_utf8_lossy(a).into_owned());
+    let name = exe.rsplit('/').next().unwrap_or(&exe).to_owned();
+    Some(Program { name, args: std::iter::once(exe.clone()).chain(args).collect() })
+}
+
 /// Whether macOS lets this process read protected folders (Mail, Safari, the Trash, other apps'
 /// data). Without Full Disk Access those read as empty.
 pub fn full_disk_access() -> bool {
@@ -255,7 +523,6 @@ pub fn now() -> i64 {
 }
 
 pub fn mtime(path: &Path) -> i64 {
-    use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(path).map(|m| m.mtime()).unwrap_or(0)
 }
 
@@ -408,6 +675,66 @@ mod tests {
         assert!(!cwds.iter().any(|c| c.starts_with(dir.join("ours"))), "{cwds:?}");
         assert!(cwds.iter().any(|c| c.starts_with(dir.join("theirs"))), "{cwds:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn programs_are_matched_to_the_folder_they_run_from() {
+        let mut raw = 3u32.to_ne_bytes().to_vec();
+        raw.extend(b"/opt/bin/node\0\0\0\0node\0/h/.npm/_npx/ab/cli.js\0--dir=/h/work\0SECRET=/h/env\0");
+        let node = parse_args(&raw).unwrap();
+        assert_eq!(node.name, "node");
+        assert_eq!(node.args, ["/opt/bin/node", "node", "/h/.npm/_npx/ab/cli.js", "--dir=/h/work"]);
+        let list = [node];
+        let by = |dir: &str| running_from(&list, Path::new(dir));
+        assert_eq!(by("/h/.npm/_npx/ab"), Some("node"));
+        assert_eq!(by("/h/work"), Some("node"), "the folder itself, at the end of an argument");
+        assert_eq!(by("/h/.npm/_npx/a"), None, "only whole names");
+        assert_eq!(by("/h/env"), None, "the environment isn't read");
+        assert!(parse_args(&[]).is_none() && parse_args(&raw[..6]).is_none());
+
+        // For real: this test's own process is listed, with the executable it runs from.
+        let exe = std::env::current_exe().unwrap();
+        assert!(running_from(&programs(), exe.parent().unwrap()).is_some());
+    }
+
+    #[test]
+    fn capacity_adds_up() {
+        let d = capacity(Path::new("/"));
+        assert!(d.total > 0 && d.free + d.held <= d.total, "{d:?}");
+        assert_eq!(d.used(), d.total - d.free - d.held);
+        assert_eq!(disk(Path::new("/nonexistent/path")).total, 0);
+    }
+
+    #[test]
+    fn what_snapshots_hold_is_counted_until_macos_counts_it() {
+        let gb = 1_000_000_000;
+        let read = |free: u64, held: u64| Disk { total: 500 * gb, free: free * gb, held: held * gb };
+        let snaps = ["com.apple.a", "com.apple.b"].map(String::from);
+        assert_eq!(Pinned::new(4 * gb, &read(10, 20), &[], None), None, "nothing holds it");
+        assert_eq!(Pinned::new(0, &read(10, 20), &snaps, None), None);
+
+        // Deleting 4 GB moved neither figure, but it is available.
+        let mut p = Pinned::new(4 * gb, &read(10, 20), &snaps, None).unwrap();
+        assert!(p.update(&read(10, 20), &snaps));
+        assert_eq!(p.applied(read(10, 20)).held, 24 * gb);
+        // Writing 2 GB more is still use.
+        assert_eq!(p.applied(read(8, 20)).used(), read(10, 20).used() - 2 * gb);
+        // macOS has noticed 3 GB of it. That stays noticed when another snapshot expires.
+        assert!(p.update(&read(10, 23), &snaps));
+        assert_eq!(p.applied(read(10, 23)).held, 24 * gb);
+        assert!(p.update(&read(13, 20), &snaps));
+        assert_eq!(p.applied(read(13, 20)).held, 21 * gb);
+        // A second cleanup carries what's left of the first.
+        let q = Pinned::new(2 * gb, &read(13, 20), &snaps, Some(&p)).unwrap();
+        assert_eq!(q.applied(read(13, 20)).held, 23 * gb);
+        let none = Pinned::new(0, &read(13, 20), &snaps, Some(&p)).unwrap();
+        assert_eq!(none.applied(read(13, 20)), p.applied(read(13, 20)), "one that deleted nothing changes nothing");
+        assert!(!p.clone().update(&read(13, 30), &snaps), "all of it noticed");
+        assert!(!p.update(&read(13, 20), &["com.apple.c".into()]), "the snapshot that held it is gone");
+
+        // Never more than there is.
+        let full = Pinned::new(900 * gb, &read(10, 20), &snaps, None).unwrap();
+        assert_eq!(full.applied(read(10, 20)).used(), 0);
     }
 
     #[test]

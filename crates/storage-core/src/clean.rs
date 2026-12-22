@@ -8,8 +8,9 @@
 //! - The Trash itself is emptied: all of it, or, when macOS hides it from Storage (no Full Disk
 //!   Access), what Storage moved there itself.
 //!
-//! Every path is checked against the home folder first. Only entries produced by a scan are
-//! ever acted on; callers look them up by key rather than passing paths in.
+//! Every path is checked against the home folder first, or against the external drive it was found
+//! on, which must still be the same drive. Only entries produced by a scan are ever acted on;
+//! callers look them up by key rather than passing paths in.
 
 use crate::bulk::{self, Kind};
 use crate::git;
@@ -17,6 +18,7 @@ use crate::remove;
 use crate::rules::{self, Tier};
 use crate::scan::{Entry, Trashed};
 use crate::sys;
+use crate::volumes::Volume;
 use serde::Serialize;
 use std::fs;
 use std::io;
@@ -36,6 +38,8 @@ pub enum Method {
     Command,
     /// The Trash was emptied.
     Empty,
+    /// It was no longer there, so nothing was cleared.
+    Gone,
 }
 
 pub fn method(e: &Entry) -> Method {
@@ -48,6 +52,17 @@ pub fn method(e: &Entry) -> Method {
             Tier::Safe => Method::Delete,
             Tier::Review => Method::Trash,
         }
+    }
+}
+
+/// Bytes that clearing `e` won't free yet, because the volume's local snapshots hold them too. What only
+/// moves to the Trash frees nothing either way. Asked just before, since afterwards nothing can say.
+pub fn pinned(e: &Entry) -> u64 {
+    match (method(e), &e.trashed) {
+        (Method::Trash | Method::Gone, _) => 0,
+        (Method::Empty, None) => bulk::pinned(&e.abs),
+        (Method::Empty, Some(items)) => items.iter().map(|t| bulk::pinned(&t.path)).sum(),
+        (Method::Delete | Method::Command, _) => bulk::pinned(&e.abs).min(e.size),
     }
 }
 
@@ -112,16 +127,60 @@ pub fn guard(home: &Path, path: &Path) -> Result<PathBuf, String> {
         }
         root.clone()
     };
+    not_linked(&root, path, &meta)?;
+    Ok(root)
+}
+
+/// [`guard`] for an external drive: only what is strictly inside it, belongs to the user, isn't part
+/// of what macOS keeps there, and only while it's the drive that was scanned.
+pub fn guard_drive(drive: &Volume, path: &Path) -> Result<PathBuf, String> {
+    if !drive.connected() {
+        return Err(disconnected(drive));
+    }
+    let refuse = || format!("refusing to remove {}", path.display());
+    let rel = path.strip_prefix(&drive.path).map_err(|_| refuse())?;
+    let mut names = Vec::new();
+    for part in rel.components() {
+        let Component::Normal(name) = part else { return Err(refuse()) };
+        names.push(name.to_string_lossy());
+    }
+    let top = names.first().ok_or_else(refuse)?.as_ref();
+    let system = [".Trashes", "Backups.backupdb"].contains(&top) || rules::DRIVE_SYSTEM.contains(&top);
+    let whole = names.len() == 1 && (PROTECTED.contains(&top) || rules::DRIVE_MACOS.contains(&top) || top == "Users");
+    if system || whole {
+        return Err(refuse());
+    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.uid() != sys::uid() {
+        return Err(format!("{} belongs to another user", path.display()));
+    }
+    not_linked(&drive.path, path, &meta)?;
+    Ok(drive.path.clone())
+}
+
+fn disconnected(drive: &Volume) -> String {
+    format!("“{}” isn't connected any more, or another drive took its place; scan it again", drive.name)
+}
+
+/// The path only looks contained in `root` if neither it nor any folder on the way down is a link
+/// to somewhere else.
+fn not_linked(root: &Path, path: &Path, meta: &fs::Metadata) -> Result<(), String> {
     if meta.file_type().is_symlink() {
         return Err(format!("{} is now a symlink; skipped", path.display()));
     }
-    // The path only looks contained if no folder on the way down is a link to somewhere else.
     let parent = path.parent().unwrap_or(path);
-    let lexical = fs::canonicalize(&root).map(|r| r.join(parent.strip_prefix(&root).unwrap_or(Path::new(""))));
+    let lexical = fs::canonicalize(root).map(|r| r.join(parent.strip_prefix(root).unwrap_or(Path::new(""))));
     if fs::canonicalize(parent).ok() != lexical.ok() {
         return Err(format!("{} is reached through a symlink; skipped", path.display()));
     }
-    Ok(root)
+    Ok(())
+}
+
+fn guard_entry(home: &Path, e: &Entry, path: &Path) -> Result<PathBuf, String> {
+    match &e.drive {
+        Some(drive) => guard_drive(drive, path),
+        None => guard(home, path),
+    }
 }
 
 /// `~/path` for home-relative paths, the path itself otherwise.
@@ -215,7 +274,11 @@ fn recheck_with(home: &Path, e: &Entry, running: &dyn Fn() -> std::collections::
     // Things that were free to go when scanned and aren't any more: a version that has become the
     // default, a cache whose app has been started.
     if e.hold.is_none() {
-        if e.rec == "toolchains" && crate::scan::default_toolchains(home).contains(&e.path) {
+        if let Some(by) = e.used_by(home, &sys::programs()) {
+            return Err(format!("{}: {by} is running from it now; quit that first", shown(&e.path)));
+        }
+        let rel = e.moved_from.as_ref().unwrap_or(&e.path);
+        if e.rec == "toolchains" && crate::scan::default_toolchains(home).contains(rel) {
             return changed("became the default version");
         }
         let app = e.label.as_deref().and_then(|l| l.split(": ").next());
@@ -239,11 +302,21 @@ fn recheck_worktree(home: &Path, e: &Entry, gitdir: &Path) -> Result<Option<git:
     if !seen.busy {
         match sys::process_cwds() {
             None => return stop("couldn't check whether anything is running in it"),
-            Some(cwds) if cwds.iter().any(|cwd| cwd.starts_with(&e.abs)) => {
+            Some(cwds)
+                if cwds.iter().any(|cwd| cwd.starts_with(&e.abs))
+                    || sys::running_from(&sys::programs(), &e.abs).is_some() =>
+            {
                 return stop("something is running in it now");
             }
             Some(_) => {}
         }
+    }
+    // Unplugged isn't deleted: git can answer once the drive is back.
+    if let Some(drive) = crate::volumes::absent(gitdir) {
+        return Err(format!(
+            "{}: its repository is on “{drive}”, which isn't connected; connect it and scan again",
+            shown(&e.path)
+        ));
     }
     // Whether git has a record of it has to be what the user was shown, too: a repository that
     // came back can now say what is uncommitted, and one that went can no longer vouch for anything.
@@ -316,13 +389,22 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     let c = |p: &Path| {
         std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
     };
+    let to_path = to;
     let (from, to) = (c(from)?, c(to)?);
-    // SAFETY: both are valid NUL-terminated paths.
+    // SAFETY (both calls): both are valid NUL-terminated paths.
     if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        return Ok(());
     }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() != Some(libc::ENOTSUP) {
+        return Err(err);
+    }
+    // exFAT can't do it in one step, so look first. A file created at `to` in the moment between
+    // the two would be replaced; the names used here make that very unlikely.
+    if fs::symlink_metadata(to_path).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 /// Moves everything in `dir` except `spare` to the Trash as one folder (so it can be put back as
@@ -412,6 +494,10 @@ pub fn clean_noting(
             rules::DOCKER_CLEANUP_HOLD
         ));
     }
+    // Before asking whether anything is still there: on a drive that has gone, nothing is.
+    if let Some(drive) = e.drive.as_ref().filter(|d| !d.connected()) {
+        return Err(disconnected(drive));
+    }
     let how = method(e);
     let fail = |err: io::Error| format!("{}: {err}", shown(&e.path));
     match how {
@@ -432,23 +518,32 @@ pub fn clean_noting(
             }
         }
         // Refuses a Trash that is a link to somewhere else, and never follows one inside it.
-        Method::Empty => match &e.trashed {
-            None => remove::empty_under(home, Path::new(".Trash")).map_err(|err| format!("~/.Trash: {err}"))?,
-            Some(items) => empty_trashed(home, items)?,
-        },
+        Method::Empty => {
+            // Which Trash is never taken from the entry's path: the user's own, or theirs on that drive.
+            let (root, trash) = match &e.drive {
+                Some(drive) => (drive.path.as_path(), drive.trash()),
+                None => (home, home.join(".Trash")),
+            };
+            let rel = trash.strip_prefix(root).map_err(|_| "no Trash")?;
+            match &e.trashed {
+                None => remove::empty_under(root, rel).map_err(fail)?,
+                Some(items) => empty_trashed(root, rel, items)?,
+            }
+        }
+        Method::Gone => {}
         Method::Delete => {
             if !exists(&e.abs) {
-                return Ok(how);
+                return Ok(Method::Gone);
             }
-            let root = guard(home, &e.abs)?;
+            let root = guard_entry(home, e, &e.abs)?;
             recheck(home, e)?;
             remove::remove_under(&root, &e.abs, e.ident).map_err(fail)?;
         }
         Method::Trash => {
             if !exists(&e.abs) {
-                return Ok(how);
+                return Ok(Method::Gone);
             }
-            let root = guard(home, &e.abs)?;
+            let root = guard_entry(home, e, &e.abs)?;
             recheck(home, e)?;
             let fresh = match &e.gitdir {
                 Some(gitdir) => recheck_worktree(home, e, gitdir)?,
@@ -508,7 +603,7 @@ pub fn clean_noting(
             // An Android emulator is a folder plus a sibling `.ini` that points at it.
             if e.rec == "android" && e.abs.extension().is_some_and(|x| x == "avd") {
                 let ini = e.abs.with_extension("ini");
-                if exists(&ini) && guard(home, &ini).is_ok() {
+                if exists(&ini) && guard_entry(home, e, &ini).is_ok() {
                     let _ = move_to_trash(&ini);
                 }
             }
@@ -526,11 +621,11 @@ fn located(held: &remove::Held) -> Option<Trashed> {
 /// there: without Full Disk Access macOS won't list the Trash, but still lets what is in it be
 /// removed. Anything since put back, emptied from Finder, or replaced by something else with the
 /// same name is left alone.
-fn empty_trashed(home: &Path, items: &[Trashed]) -> Result<(), String> {
-    let home = fs::canonicalize(home).map_err(|err| format!("~: {err}"))?;
-    let trash = home.join(".Trash");
+fn empty_trashed(root: &Path, trash: &Path, items: &[Trashed]) -> Result<(), String> {
+    let root = fs::canonicalize(root).map_err(|err| format!("{}: {err}", root.display()))?;
+    let trash = root.join(trash);
     if !fs::symlink_metadata(&trash).is_ok_and(|m| m.is_dir()) {
-        return Err("~/.Trash isn't a folder any more; left alone".into());
+        return Err(format!("{} isn't a folder any more; left alone", trash.display()));
     }
     let mut first = Ok(());
     for item in items {
@@ -542,8 +637,8 @@ fn empty_trashed(home: &Path, items: &[Trashed]) -> Result<(), String> {
         if !fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == item.ident) {
             continue;
         }
-        let removed = remove::remove_under(&home, &path, Some(item.ident))
-            .map_err(|err| format!("~/.Trash/{}: {err}", name.display()));
+        let removed =
+            remove::remove_under(&root, &path, Some(item.ident)).map_err(|err| format!("{}: {err}", path.display()));
         first = first.and(removed);
     }
     first

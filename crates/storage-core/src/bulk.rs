@@ -4,12 +4,15 @@
 //! goes to the kernel, one round trip per file. `getattrlistbulk(2)` returns names, types, sizes,
 //! link counts, owners and modification times for a whole batch at once.
 
+use rayon::prelude::*;
+use std::collections::HashMap;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -33,6 +36,8 @@ pub struct Item {
     pub size: u64,
     pub mtime: i64,
     pub uid: u32,
+    /// How much of `size` a snapshot also holds. Only [`pinned`] asks for it; 0 otherwise.
+    pinned: u64,
 }
 
 const ATTR_CMN_NAME: u32 = 0x0000_0001;
@@ -45,6 +50,12 @@ const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
 const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
+// These three are the "extended common" attributes, which are asked for in the fork group's place.
+const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x0000_0200;
+const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x0000_0020;
+/// The file shares blocks with a clone of it.
+const EF_MAY_SHARE_BLOCKS: u64 = 1;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
@@ -65,10 +76,37 @@ pub fn list(dir: &Path, follow: bool) -> io::Result<Vec<Item>> {
 /// [`list`], plus how many entries were left out because the system wouldn't describe them.
 /// A walk that adds things up can ignore those; one that must prove nothing changed can't.
 pub fn list_counting(dir: &Path, follow: bool) -> io::Result<(Vec<Item>, usize)> {
-    match list_bulk(dir, follow) {
+    match list_bulk(dir, follow, false) {
         // Some file systems (network shares, FUSE) don't support the bulk call.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => list_stat(dir),
         other => other,
+    }
+}
+
+/// Bytes under `path` (a file, or a folder and everything in it) that deleting it won't free yet,
+/// because a snapshot of the volume holds them too. Blocks shared with a clone, or with a hard link
+/// somewhere else, aren't counted: no snapshot's end frees those. 0 where the file system can't say.
+pub fn pinned(path: &Path) -> u64 {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return 0 };
+    let links = Mutex::new(HashMap::new());
+    let found = list_bulk(dir, true, true).ok().and_then(|(items, _)| items.into_iter().find(|i| *i.name == *name));
+    found.map_or(0, |i| pinned_item(path, &i, &links))
+}
+
+fn pinned_item(path: &Path, item: &Item, links: &Mutex<HashMap<u64, u32>>) -> u64 {
+    match item.kind {
+        Kind::Dir => {
+            let items = list_bulk(path, false, true).map(|(items, _)| items).unwrap_or_default();
+            let inside = items.par_iter().filter(|i| i.dev == item.dev);
+            inside.map(|i| pinned_item(&path.join(&i.name), i, links)).sum()
+        }
+        Kind::File if item.nlink > 1 && item.pinned > 0 => {
+            let mut links = links.lock().unwrap();
+            let seen = links.entry(item.ino).or_default();
+            *seen += 1;
+            if *seen == item.nlink { item.pinned } else { 0 }
+        }
+        _ => item.pinned,
     }
 }
 
@@ -81,7 +119,7 @@ impl Drop for Fd {
     }
 }
 
-fn list_bulk(dir: &Path, follow: bool) -> io::Result<(Vec<Item>, usize)> {
+fn list_bulk(dir: &Path, follow: bool, shared: bool) -> io::Result<(Vec<Item>, usize)> {
     let c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
     // SAFETY: `c` is a valid NUL-terminated path.
@@ -102,6 +140,11 @@ fn list_bulk(dir: &Path, follow: bool) -> io::Result<(Vec<Item>, usize)> {
         | ATTR_CMN_FILEID
         | ATTR_CMN_ERROR;
     want.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
+    let mut options = 0;
+    if shared {
+        want.forkattr = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS;
+        options = FSOPT_ATTR_CMN_EXTENDED;
+    }
 
     BUF.with_borrow_mut(|buf| {
         buf.resize(BUF_SIZE / 8, 0);
@@ -109,8 +152,9 @@ fn list_bulk(dir: &Path, follow: bool) -> io::Result<(Vec<Item>, usize)> {
         let mut skipped = 0;
         loop {
             // SAFETY: `fd` is an open folder, `want` outlives the call and the buffer is BUF_SIZE bytes.
-            let n =
-                unsafe { libc::getattrlistbulk(fd.0, (&raw mut want).cast(), buf.as_mut_ptr().cast(), BUF_SIZE, 0) };
+            let n = unsafe {
+                libc::getattrlistbulk(fd.0, (&raw mut want).cast(), buf.as_mut_ptr().cast(), BUF_SIZE, options)
+            };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -159,6 +203,7 @@ fn read_u64(b: &[u8], at: usize) -> Option<u64> {
 fn parse(e: &[u8]) -> Option<Item> {
     let common = read_u32(e, 4)?;
     let file = read_u32(e, 16)?;
+    let extended = read_u32(e, 20)?;
     let mut at = 24;
     if common & ATTR_CMN_ERROR != 0 {
         if read_u32(e, at)? != 0 {
@@ -215,11 +260,19 @@ fn parse(e: &[u8]) -> Option<Item> {
     let mut size = 0;
     if file & ATTR_FILE_ALLOCSIZE != 0 {
         size = read_u64(e, at)?;
+        at += 8;
+    }
+    let mut pinned = 0;
+    if extended & ATTR_CMNEXT_PRIVATESIZE != 0 && extended & ATTR_CMNEXT_EXT_FLAGS != 0 {
+        let (private, flags) = (read_u64(e, at)?, read_u64(e, at + 8)?);
+        if flags & EF_MAY_SHARE_BLOCKS == 0 {
+            pinned = size.saturating_sub(private);
+        }
     }
     if kind != Kind::File {
-        (nlink, size) = (1, 0);
+        (nlink, size, pinned) = (1, 0, 0);
     }
-    Some(Item { name, kind, dev, ino, nlink, size, mtime, uid })
+    Some(Item { name, kind, dev, ino, nlink, size, mtime, uid, pinned })
 }
 
 /// The portable way: one `lstat` per entry.
@@ -253,6 +306,7 @@ fn list_stat(dir: &Path) -> io::Result<(Vec<Item>, usize)> {
                 size: if file { md.blocks() * 512 } else { 0 },
                 mtime: md.mtime(),
                 uid: md.uid(),
+                pinned: 0,
             })
         })
         .collect();
@@ -282,7 +336,7 @@ mod tests {
 
         for d in [dir.clone(), dir.join("sub")] {
             let key = |i: &Item| i.name.clone();
-            let (mut fast, _) = list_bulk(&d, false).unwrap();
+            let (mut fast, _) = list_bulk(&d, false, false).unwrap();
             let (mut slow, _) = list_stat(&d).unwrap();
             fast.sort_by_key(key);
             slow.sort_by_key(key);
@@ -302,5 +356,49 @@ mod tests {
         assert_eq!(list(&dir.join("to-sub"), true).unwrap().len(), 2501);
         assert!(list(&dir.join("small.txt"), true).is_err(), "not a folder");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A file made just now is in no snapshot (one taken this very second aside), and what it shares
+    /// with a clone isn't a snapshot's doing.
+    #[test]
+    fn new_files_and_clones_are_not_pinned() {
+        let dir = std::env::temp_dir().join(format!("storage-pinned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.bin"), vec![7u8; 300_000]).unwrap();
+        let cloned =
+            std::process::Command::new("cp").arg("-c").arg(dir.join("a.bin")).arg(dir.join("sub/b.bin")).status();
+        assert!(cloned.unwrap().success());
+        fs::hard_link(dir.join("a.bin"), dir.join("sub/link.bin")).unwrap();
+        let (with, _) = list_bulk(&dir, false, true).unwrap();
+        let (mut plain, _) = list_bulk(&dir, false, false).unwrap();
+        assert_eq!(with.len(), plain.len());
+        for i in &with {
+            let p = plain.iter_mut().find(|p| p.name == i.name).unwrap();
+            assert_eq!((i.kind, i.ino, i.nlink, i.size, i.mtime), (p.kind, p.ino, p.nlink, p.size, p.mtime));
+        }
+        assert_eq!(pinned(&dir), 0);
+        assert_eq!(pinned(&dir.join("a.bin")), 0);
+        assert_eq!(pinned(&dir.join("missing")), 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hard_links_are_pinned_once_and_only_when_all_of_them_go() {
+        let links = Mutex::new(HashMap::new());
+        let item = |ino, nlink| Item {
+            name: "f".into(),
+            kind: Kind::File,
+            dev: 1,
+            ino,
+            nlink,
+            size: 100,
+            mtime: 0,
+            uid: 0,
+            pinned: 80,
+        };
+        let sum = |items: &[Item]| items.iter().map(|i| pinned_item(Path::new("/f"), i, &links)).sum::<u64>();
+        assert_eq!(sum(&[item(1, 1), item(2, 2), item(2, 2)]), 160);
+        assert_eq!(sum(&[item(3, 3), item(3, 3)]), 0, "a third link elsewhere keeps the file");
     }
 }

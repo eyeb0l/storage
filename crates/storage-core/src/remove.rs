@@ -191,7 +191,7 @@ pub fn empty_under(root: &Path, rel: &Path) -> io::Result<()> {
             None => stat_at(&dir, &name).map(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR),
         };
         let result = is_dir.and_then(|d| remove_entry(&dir, &name, d, dev, 0, None));
-        first = first.and(result);
+        first = first.and(unless_gone(result));
     }
     first
 }
@@ -213,8 +213,19 @@ fn unlink_checked(parent: &Dir, name: &CStr, ino: u64) -> io::Result<()> {
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let aside = CString::new(format!(".storage-removing-{}-{n}", std::process::id())).map_err(|_| invalid())?;
     let rename = |from: &CStr, to: &CStr| {
-        // SAFETY: `parent` is open and both names are NUL-terminated. Never replaces anything.
-        check(unsafe { libc::renameatx_np(parent.0, from.as_ptr(), parent.0, to.as_ptr(), libc::RENAME_EXCL) })
+        // SAFETY (both calls): `parent` is open and both names are NUL-terminated.
+        let renamed =
+            check(unsafe { libc::renameatx_np(parent.0, from.as_ptr(), parent.0, to.as_ptr(), libc::RENAME_EXCL) });
+        // Never replaces anything, except that exFAT can't promise that in one step, so there the
+        // name is looked up first. Setting aside uses a name nothing else would, so only putting a
+        // file back could ever meet one created in that instant.
+        match renamed {
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => match stat_at(parent, to) {
+                Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+                Err(_) => check(unsafe { libc::renameat(parent.0, from.as_ptr(), parent.0, to.as_ptr()) }),
+            },
+            other => other,
+        }
     };
     rename(name, &aside)?;
     let st = stat_at(parent, &aside)?;
@@ -267,11 +278,11 @@ fn remove_entry(
     }
     let entries = read_names(&dir)?;
     let one = |(child, child_is_dir): &(CString, Option<bool>)| -> io::Result<()> {
-        let child_is_dir = match child_is_dir {
-            Some(d) => *d,
-            None => stat_at(&dir, child)?.st_mode & libc::S_IFMT == libc::S_IFDIR,
+        let is_dir = match child_is_dir {
+            Some(d) => Ok(*d),
+            None => stat_at(&dir, child).map(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR),
         };
-        remove_entry(&dir, child, child_is_dir, dev, depth + 1, None)
+        unless_gone(is_dir.and_then(|d| remove_entry(&dir, child, d, dev, depth + 1, None)))
     };
     let emptied = if depth < PARALLEL_DEPTH && entries.len() > 1 {
         entries.par_iter().map(one).reduce(|| Ok(()), |a, b| a.and(b))
@@ -292,6 +303,12 @@ fn remove_entry(
     }
     // SAFETY: `parent` is open and `name` is NUL-terminated.
     check(unsafe { libc::unlinkat(parent.0, name.as_ptr(), libc::AT_REMOVEDIR) }).map(drop)
+}
+
+/// Something listed a moment ago that has gone by itself is as removed as it gets. On exFAT that is
+/// routine: a file's attributes live in a `._name` file beside it, which goes when the file does.
+fn unless_gone(result: io::Result<()>) -> io::Result<()> {
+    result.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 /// Opens a folder inside `parent`, making it accessible first if its owner locked themselves out.

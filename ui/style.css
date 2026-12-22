@@ -42,6 +42,21 @@ button { font: inherit; color: inherit; }
 .wrap { max-width: 880px; margin: 0 auto; padding: 46px 24px 120px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; }
 
+/* ---------- drives ---------- */
+
+.drives { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 14px; }
+.drive {
+  display: inline-flex; align-items: center; gap: 9px; min-width: 0; max-width: 100%; padding: 7px 13px 7px 11px;
+  border: 1px solid var(--line); border-radius: 11px; background: none; color: var(--muted); font-size: 13.5px; font-weight: 500; cursor: pointer;
+}
+.drive .dn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drive .num { flex: none; color: var(--faint); font-size: 12.5px; font-weight: 400; }
+.drive .pix { flex: none; opacity: 0.7; }
+.drive:hover:not(:disabled) { color: var(--ink); background: var(--hover); }
+.drive:disabled { opacity: 0.45; cursor: default; }
+.drive[aria-pressed="true"] { color: var(--ink); background: var(--card-hi); border-color: rgb(255 255 255 / 0.14); cursor: default; }
+.drive[aria-pressed="true"] .pix { opacity: 1; }
+
 /* ---------- hero ---------- */
 
 .hero {

@@ -37,6 +37,10 @@ pub struct Worktree {
     /// The repo no longer knows about this worktree (deleted or pruned), so git can't inspect it.
     /// Its contents were not checked.
     pub orphaned: bool,
+    /// The drive its repository is on, when that isn't connected. Then git can't be asked either,
+    /// but the repository hasn't gone anywhere.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
     /// git couldn't be asked (missing, timed out, refused), so nothing above is known. Never
     /// treated as clean.
     pub unknown: bool,
@@ -128,7 +132,9 @@ pub fn inspect(wt: &Path, rel: &str, gitdir: &Path, home: &Path) -> Worktree {
         });
     }
     if !gitdir.is_dir() {
-        info.orphaned = true;
+        info.away = crate::volumes::absent(gitdir);
+        info.unknown = info.away.is_some();
+        info.orphaned = info.away.is_none();
         return info;
     }
     info.locked = gitdir.join("locked").exists();
