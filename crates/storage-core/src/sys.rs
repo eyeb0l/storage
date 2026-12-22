@@ -54,14 +54,29 @@ fn capacity(path: &Path) -> Disk {
     Disk { total, free, held }
 }
 
-/// [`disk`] just after things were deleted there, `pinned` bytes of which are still in `snapshots`.
-pub fn disk_after(path: &Path, pinned: u64, snapshots: &[String]) -> Disk {
+/// A volume just before things are deleted there. macOS may notice them while that is still going on,
+/// which only a reading from before it can tell.
+pub struct Baseline {
+    /// The system's own figures.
+    disk: Disk,
+    /// What still stands in for an earlier cleanup.
+    earlier: Option<Pinned>,
+    pub snapshots: Vec<String>,
+}
+
+pub fn baseline(path: &Path) -> Baseline {
+    let dev = std::fs::metadata(path).map(|m| m.dev()).ok();
+    let earlier = dev.and_then(|dev| PINNED.lock().unwrap().get(&dev).cloned());
+    Baseline { disk: capacity(path), earlier, snapshots: local_snapshots(path) }
+}
+
+/// [`disk`] just after things were deleted there, `pinned` bytes of which are still in snapshots.
+pub fn disk_after(path: &Path, pinned: u64, before: &Baseline) -> Disk {
     settle(path);
     if let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) {
-        let disk = capacity(path);
         let mut all = PINNED.lock().unwrap();
-        let earlier = all.remove(&dev);
-        all.extend(Pinned::new(pinned, &disk, snapshots, earlier.as_ref()).map(|p| (dev, p)));
+        all.remove(&dev);
+        all.extend(Pinned::new(pinned, before).map(|p| (dev, p)));
     }
     disk(path)
 }
@@ -101,7 +116,7 @@ fn settle(path: &Path) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pinned {
     bytes: u64,
-    /// [`Disk::held`] when they were deleted, and the most of `bytes` it has been seen to take in.
+    /// [`Disk::held`] before they were deleted, and the most of `bytes` it has been seen to take in.
     held: u64,
     counted: u64,
     /// The last snapshot taken before that. Once it's gone, the blocks are free.
@@ -109,11 +124,11 @@ pub struct Pinned {
 }
 
 impl Pinned {
-    /// `bytes` were just deleted, `disk` is the system's reading since, and `snapshots` the volume's.
-    /// `earlier` is what was standing in for an earlier cleanup, of which only what is still
-    /// uncounted in this reading is carried on.
-    pub fn new(bytes: u64, disk: &Disk, snapshots: &[String], earlier: Option<&Pinned>) -> Option<Pinned> {
-        let earlier = earlier.cloned().and_then(|mut e| e.update(disk, snapshots).then_some(e));
+    /// `bytes` have been deleted since `before`. Of what stood in for an earlier cleanup, only what
+    /// was still uncounted then is carried on.
+    fn new(bytes: u64, before: &Baseline) -> Option<Pinned> {
+        let Baseline { disk, earlier, snapshots } = before;
+        let earlier = earlier.clone().and_then(|mut e| e.update(disk, snapshots).then_some(e));
         let left = earlier.as_ref().map_or(0, Pinned::uncounted);
         // One end for the two of them: that of whichever is more.
         let snapshot = match &earlier {
@@ -712,11 +727,14 @@ mod tests {
         let gb = 1_000_000_000;
         let read = |free: u64, held: u64| Disk { total: 500 * gb, free: free * gb, held: held * gb };
         let snaps = ["com.apple.a", "com.apple.b"].map(String::from);
-        assert_eq!(Pinned::new(4 * gb, &read(10, 20), &[], None), None, "nothing holds it");
-        assert_eq!(Pinned::new(0, &read(10, 20), &snaps, None), None);
+        let new = |bytes: u64, disk: Disk, snapshots: &[String], earlier: Option<&Pinned>| {
+            Pinned::new(bytes, &Baseline { disk, earlier: earlier.cloned(), snapshots: snapshots.to_vec() })
+        };
+        assert_eq!(new(4 * gb, read(10, 20), &[], None), None, "nothing holds it");
+        assert_eq!(new(0, read(10, 20), &snaps, None), None);
 
         // Deleting 4 GB moved neither figure, but it is available.
-        let mut p = Pinned::new(4 * gb, &read(10, 20), &snaps, None).unwrap();
+        let mut p = new(4 * gb, read(10, 20), &snaps, None).unwrap();
         assert!(p.update(&read(10, 20), &snaps));
         assert_eq!(p.applied(read(10, 20)).held, 24 * gb);
         // Writing 2 GB more is still use.
@@ -727,23 +745,28 @@ mod tests {
         assert!(p.update(&read(13, 20), &snaps));
         assert_eq!(p.applied(read(13, 20)).held, 21 * gb);
         // A second cleanup carries what's left of the first.
-        let q = Pinned::new(2 * gb, &read(13, 20), &snaps, Some(&p)).unwrap();
+        let q = new(2 * gb, read(13, 20), &snaps, Some(&p)).unwrap();
         assert_eq!(q.applied(read(13, 20)).held, 23 * gb);
-        let none = Pinned::new(0, &read(13, 20), &snaps, Some(&p)).unwrap();
+        let none = new(0, read(13, 20), &snaps, Some(&p)).unwrap();
         assert_eq!(none.applied(read(13, 20)), p.applied(read(13, 20)), "one that deleted nothing changes nothing");
-        // What macOS noticed of the first while the second ran isn't carried over.
-        let first = Pinned::new(4 * gb, &read(10, 20), &snaps, None).unwrap();
-        let r = Pinned::new(2 * gb, &read(10, 23), &snaps, Some(&first)).unwrap();
+        // What macOS noticed of the first before the second isn't carried over.
+        let first = new(4 * gb, read(10, 20), &snaps, None).unwrap();
+        let r = new(2 * gb, read(10, 23), &snaps, Some(&first)).unwrap();
         assert_eq!(r.applied(read(10, 23)).held, 26 * gb);
-        assert_eq!(Pinned::new(0, &read(10, 24), &snaps, Some(&first)), None);
-        // Nor is what the snapshot that has since gone was holding.
+        assert_eq!(new(0, read(10, 24), &snaps, Some(&first)), None);
+        // What it noticed of either while the second ran is seen in the reading after it.
+        let mut during = new(2 * gb, read(10, 20), &snaps, Some(&first)).unwrap();
+        assert!(during.update(&read(10, 23), &snaps));
+        assert_eq!(during.applied(read(10, 23)).held, 26 * gb);
+        assert!(!during.update(&read(10, 26), &snaps));
+        // What the snapshot that has since gone was holding isn't carried over either.
         let later = ["com.apple.c".to_owned()];
-        assert_eq!(Pinned::new(2 * gb, &read(13, 20), &later, Some(&p)).unwrap().applied(read(13, 20)).held, 22 * gb);
+        assert_eq!(new(2 * gb, read(13, 20), &later, Some(&p)).unwrap().applied(read(13, 20)).held, 22 * gb);
         assert!(!p.clone().update(&read(13, 30), &snaps), "all of it noticed");
         assert!(!p.update(&read(13, 20), &["com.apple.c".into()]), "the snapshot that held it is gone");
 
         // Never more than there is.
-        let full = Pinned::new(900 * gb, &read(10, 20), &snaps, None).unwrap();
+        let full = new(900 * gb, read(10, 20), &snaps, None).unwrap();
         assert_eq!(full.applied(read(10, 20)).used(), 0);
     }
 

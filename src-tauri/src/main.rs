@@ -222,7 +222,7 @@ async fn clean(
     stop.store(false, Ordering::Release);
     let (results, moved, disk, snapshots) = tauri::async_runtime::spawn_blocking(move || {
         let mut results = Vec::new();
-        let snapshots = sys::local_snapshots(&root);
+        let baseline = sys::baseline(&root);
         // What is deleted but stays on the disk until those expire.
         let mut pinned = 0;
         // Where what went to the Trash is now, for emptying it when the Trash can't be listed.
@@ -232,7 +232,7 @@ async fn clean(
                 break;
             }
             let _ = on_progress.send(CleanEvent::Start { key: e.key.clone() });
-            let kept = if snapshots.is_empty() { 0 } else { clean::pinned(&e) };
+            let kept = if baseline.snapshots.is_empty() { 0 } else { clean::pinned(&e) };
             // Driven by a UI script against a throwaway home (debug builds), the Trash is the one in
             // that home, or on its drive: the system's would be the real user's, whatever HOME says.
             #[cfg(debug_assertions)]
@@ -259,8 +259,8 @@ async fn clean(
             let _ = on_progress.send(event);
             results.push((e, outcome));
         }
-        let disk = sys::disk_after(&root, pinned, &snapshots);
-        (results, moved, disk, snapshots.len())
+        let disk = sys::disk_after(&root, pinned, &baseline);
+        (results, moved, disk, baseline.snapshots.len())
     })
     .await
     .map_err(|e| format!("Cleanup stopped unexpectedly: {e}"))?;
