@@ -5,6 +5,11 @@
 //! non-activating `NSPanel`, so using it never brings Storage's main window over System Settings,
 //! and the drag carries the app bundle's file URL, which is what the list accepts.
 //!
+//! macOS 27.3 took both of those away: the link stops at the Full Disk Access row, and the list
+//! takes no drops, only what is picked in the file chooser its + button opens. Apple documents no
+//! API or link that gets further, so there the panel lists the steps that are left (`STEPS`), and
+//! the icon is for dragging into that chooser.
+//!
 //! While the panel is up a timer on the main run loop keeps it next to the System Settings window
 //! (until the panel is moved by hand), shows it only while System Settings is the frontmost app,
 //! and checks for access once a second. When access arrives the panel closes and the main window
@@ -30,7 +35,8 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
-    NSArray, NSDictionary, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL, ns_string,
+    NSArray, NSDictionary, NSNumber, NSObjectProtocol, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
+    NSSize, NSString, NSTimer, NSURL, ns_string,
 };
 use storage_core::sys;
 use tauri::{AppHandle, Emitter};
@@ -40,9 +46,19 @@ pub const GRANTED: &str = "full-disk-access";
 
 const PANE: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 
+/// What is left to do by hand from macOS 27.3 on, with the buttons named as macOS names them.
+const STEPS: [&str; 3] = [
+    "Click Full Disk Access in the list.",
+    "If Storage is there, switch it on. If not, click + and choose it, or drag it from here into the window that opens.",
+    "Bypass System Protections gives Storage full access. Choose Folders covers only the folders you pick.",
+];
+
 const WIDTH: f64 = 360.0;
-const HEIGHT: f64 = 118.0;
+/// The panel's title bar, which the content runs under.
+const TITLE: f64 = 40.0;
 const PAD: f64 = 12.0;
+/// Below each step.
+const STEP_GAP: f64 = 8.0;
 const TILE_H: f64 = 66.0;
 const ICON: f64 = 42.0;
 /// Space between the panel and the System Settings window.
@@ -201,11 +217,19 @@ fn settings_app() -> Option<Retained<NSRunningApplication>> {
     NSRunningApplication::runningApplicationsWithBundleIdentifier(settings_id()).firstObject()
 }
 
+/// System Settings, or one of its panes: each is a process of its own, and it opens the file chooser,
+/// so it may be what counts as in front just when the panel is needed.
 fn settings_in_front() -> bool {
     NSWorkspace::sharedWorkspace()
         .frontmostApplication()
         .and_then(|a| a.bundleIdentifier())
-        .is_some_and(|id| &*id == settings_id())
+        .is_some_and(|id| &*id == settings_id() || id.hasPrefix(ns_string!("com.apple.settings.")))
+}
+
+/// Whether System Settings only goes as far as the Full Disk Access row, and its list takes no drops.
+fn by_hand() -> bool {
+    let since = NSOperatingSystemVersion { majorVersion: 27, minorVersion: 3, patchVersion: 0 };
+    NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(since)
 }
 
 /// System Settings' main window, in AppKit's coordinates (origin at the bottom left of the main
@@ -236,7 +260,8 @@ fn settings_window(mtm: MainThreadMarker, pid: i32) -> Option<NSRect> {
 }
 
 /// Where the panel goes for a System Settings window: under the pane with the list if there's room,
-/// otherwise beside the window, otherwise over its bottom corner. Always on the window's screen.
+/// otherwise beside the window, if need be over some of its sidebar, otherwise over its bottom
+/// corner. Always on the window's screen.
 fn beside(mtm: MainThreadMarker, w: NSRect, size: NSSize) -> NSPoint {
     let mid = NSPoint::new(w.origin.x + w.size.width / 2.0, w.origin.y + w.size.height / 2.0);
     let screens = NSScreen::screens(mtm);
@@ -248,7 +273,7 @@ fn beside(mtm: MainThreadMarker, w: NSRect, size: NSSize) -> NSPoint {
         NSPoint::new((pane + right) / 2.0 - size.width / 2.0, bottom - GAP - size.height)
     } else if right + GAP + size.width <= vf.origin.x + vf.size.width {
         NSPoint::new(right + GAP, bottom)
-    } else if left - GAP - size.width >= vf.origin.x {
+    } else if pane - size.width >= vf.origin.x {
         NSPoint::new(left - GAP - size.width, bottom)
     } else {
         NSPoint::new(right - size.width - PAD, bottom + PAD)
@@ -273,8 +298,23 @@ fn clamp(at: NSPoint, size: NSSize, vf: NSRect) -> NSPoint {
     NSPoint::new(x.round(), y.round())
 }
 
+/// A small label that wraps, and how tall `text` makes it at that width.
+fn label(mtm: MainThreadMarker, text: &str, width: f64) -> (Retained<NSTextField>, f64) {
+    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+    label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    label.setSelectable(false);
+    let height = label.sizeThatFits(NSSize::new(width, f64::MAX)).height.ceil();
+    (label, height)
+}
+
 fn panel(mtm: MainThreadMarker, app: &Path) -> Retained<NSPanel> {
-    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, HEIGHT));
+    let by_hand = by_hand();
+    let text_x = PAD + 16.0;
+    let text_w = WIDTH - text_x - PAD;
+    let steps: Vec<_> = STEPS.iter().filter(|_| by_hand).map(|text| label(mtm, text, text_w)).collect();
+    let height = TITLE + steps.iter().map(|(_, h)| h + STEP_GAP).sum::<f64>() + TILE_H + PAD;
+    let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, height));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
         | NSWindowStyleMask::FullSizeContentView
@@ -311,8 +351,27 @@ fn panel(mtm: MainThreadMarker, app: &Path) -> Retained<NSPanel> {
     back.setState(NSVisualEffectState::Active);
     panel.setContentView(Some(&back));
 
-    let tile = Tile::new(mtm, NSRect::new(NSPoint::new(PAD, PAD), NSSize::new(WIDTH - 2.0 * PAD, TILE_H)), app);
-    back.addSubview(&tile);
+    // From the top down; the view's origin is at the bottom.
+    let mut top = height - TITLE;
+    for (i, (text, h)) in steps.iter().enumerate() {
+        let (number, _) = label(mtm, &format!("{}.", i + 1), 16.0);
+        number.setFrame(NSRect::new(NSPoint::new(PAD, top - h), NSSize::new(16.0, *h)));
+        text.setFrame(NSRect::new(NSPoint::new(text_x, top - h), NSSize::new(text_w, *h)));
+        back.addSubview(&number);
+        back.addSubview(text);
+        top -= h + STEP_GAP;
+    }
+
+    let frame = NSRect::new(NSPoint::new(PAD, PAD), NSSize::new(WIDTH - 2.0 * PAD, TILE_H));
+    let (hint, spoken) = if by_hand {
+        ("Drag into the window that + opens.", "drag into the window that the + button opens in System Settings")
+    } else {
+        (
+            "Drag into the Full Disk Access list, or switch it on if it's already there.",
+            "drag into the Full Disk Access list in System Settings",
+        )
+    };
+    back.addSubview(&Tile::new(mtm, frame, app, hint, spoken));
     panel
 }
 
@@ -397,7 +456,7 @@ define_class!(
 );
 
 impl Tile {
-    fn new(mtm: MainThreadMarker, frame: NSRect, app: &Path) -> Retained<Self> {
+    fn new(mtm: MainThreadMarker, frame: NSRect, app: &Path, hint: &str, spoken: &str) -> Retained<Self> {
         let path = NSString::from_str(&app.to_string_lossy());
         let url = NSURL::fileURLWithPath(&path);
         let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
@@ -420,12 +479,7 @@ impl Tile {
         title.setFrame(NSRect::new(NSPoint::new(text_x, 11.0), NSSize::new(text_w, 17.0)));
         this.addSubview(&title);
 
-        let hint = NSTextField::wrappingLabelWithString(
-            ns_string!("Drag into the Full Disk Access list, or switch it on if it's already there."),
-            mtm,
-        );
-        hint.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        hint.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let (hint, _) = label(mtm, hint, text_w);
         hint.setFrame(NSRect::new(NSPoint::new(text_x, 29.0), NSSize::new(text_w, 30.0)));
         this.addSubview(&hint);
 
@@ -438,9 +492,7 @@ impl Tile {
         }
 
         this.setAccessibilityElement(true);
-        this.setAccessibilityLabel(Some(&NSString::from_str(&format!(
-            "{name}: drag into the Full Disk Access list in System Settings"
-        ))));
+        this.setAccessibilityLabel(Some(&NSString::from_str(&format!("{name}: {spoken}"))));
         this
     }
 

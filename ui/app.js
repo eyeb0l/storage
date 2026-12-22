@@ -1808,7 +1808,7 @@ function wire() {
       return;
     }
     if (ev.target.closest('[data-act="privacy"]')) {
-      // Opens the pane in System Settings with a panel beside it to drag Storage into the list.
+      // Opens System Settings with a panel beside it that helps to add Storage.
       invoke("grant_access").catch(() => {});
       return;
     }

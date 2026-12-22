@@ -469,7 +469,7 @@ fn show_in_finder(path: PathBuf) -> Result<(), String> {
     Command::new("open").arg("-R").arg(target).spawn().map(drop).map_err(|e| e.to_string())
 }
 
-/// Opens Full Disk Access in System Settings, with a panel beside it to drag Storage into the list.
+/// Opens Full Disk Access in System Settings, with a panel beside it that helps to add Storage.
 /// The main window hears `full-disk-access` once it's granted.
 #[tauri::command]
 fn grant_access(app: AppHandle) -> Result<(), String> {
