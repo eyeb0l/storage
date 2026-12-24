@@ -50,6 +50,9 @@ tool folders you moved there and linked back to your home folder, and the caches
 Every drive keeps its own results, selection and Trash, and nothing on one is cleared unless it's still the
 drive that was scanned.
 
+On drives such as exFAT, Storage skips operations that need to move a file without overwriting another one.
+For example, it leaves Claude Code transcripts in place when it can't safely separate them from project memory.
+
 Network shares and read-only drives (NTFS among them) aren't listed, and a Time Machine disk is never scanned.
 macOS asks once whether Storage may use removable volumes.
 

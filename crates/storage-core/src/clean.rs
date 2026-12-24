@@ -383,30 +383,6 @@ pub fn simulator_last_used(device: &plist::Dictionary) -> Option<i64> {
         .max()
 }
 
-/// Renames `from` to `to` only if nothing is at `to`: never replaces a file.
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let c = |p: &Path| {
-        std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
-    };
-    let to_path = to;
-    let (from, to) = (c(from)?, c(to)?);
-    // SAFETY (both calls): both are valid NUL-terminated paths.
-    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::ENOTSUP) {
-        return Err(err);
-    }
-    // exFAT can't do it in one step, so look first. A file created at `to` in the moment between
-    // the two would be replaced; the names used here make that very unlikely.
-    if fs::symlink_metadata(to_path).is_ok() {
-        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-    }
-    if unsafe { libc::rename(from.as_ptr(), to.as_ptr()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-
 /// Moves everything in `dir` except `spare` to the Trash as one folder (so it can be put back as
 /// one), leaving `dir` behind for the spared folder. If the Trash doesn't take it, what was
 /// gathered is put back where it was, without replacing anything written there in the meantime:
@@ -425,7 +401,7 @@ fn trash_all_but(
     let mut moved: Vec<&str> = Vec::new();
     let mut outcome = Ok(());
     for item in items.iter().filter(|i| i.name != spare) {
-        match rename_new(&dir.join(&item.name), &holding.join(&item.name)) {
+        match remove::rename_new(&dir.join(&item.name), &holding.join(&item.name)) {
             Ok(()) => moved.push(&item.name),
             Err(e) => {
                 outcome = Err(e.to_string());
@@ -444,16 +420,13 @@ fn trash_all_but(
         outcome = outcome.and(Err("the Trash didn't take it".into()));
     }
     // Undo the gathering. Anything whose place has been taken stays in the holding folder.
-    let stuck = moved.iter().filter(|n| rename_new(&holding.join(n), &dir.join(n)).is_err()).count();
+    let stuck = moved.iter().filter(|n| remove::rename_new(&holding.join(n), &dir.join(n)).is_err()).count();
     if stuck == 0 {
         let _ = fs::remove_dir(&holding);
         return outcome;
     }
     let why = outcome.err().unwrap_or_else(|| "couldn't finish".into());
-    Err(format!(
-        "{why}; {stuck} of its items couldn't go back because something new has their names, and are in {}",
-        holding.display()
-    ))
+    Err(format!("{why}; {stuck} of its items couldn't go back and are in {}", holding.display()))
 }
 
 /// Puts a batch in the order it must run: the Trash is emptied before anything is moved into it,
