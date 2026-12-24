@@ -205,6 +205,25 @@ fn stat_at(dir: &Dir, name: &CStr) -> io::Result<libc::stat> {
     }
 }
 
+/// Moves an item only if the destination is free, including when putting it back.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    rename_new_at(libc::AT_FDCWD, &cstr(from.as_os_str())?, &cstr(to.as_os_str())?)
+}
+
+/// Never fall back to checking the name and then renaming on volumes such as exFAT:
+/// another writer could claim the name between the two calls and lose its file.
+fn rename_new_at(parent: libc::c_int, from: &CStr, to: &CStr) -> io::Result<()> {
+    // SAFETY: parent is an open directory or AT_FDCWD, and both names are NUL-terminated.
+    let result = unsafe { libc::renameatx_np(parent, from.as_ptr(), parent, to.as_ptr(), libc::RENAME_EXCL) };
+    match check(result) {
+        Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this volume can't move the item without risking an overwrite",
+        )),
+        other => other.map(drop),
+    }
+}
+
 /// Unlinks the file `name` only if it is inode `ino`. A file can't be unlinked through a
 /// descriptor, so it is first renamed to a name of its own, then checked there: the name could
 /// have been given to another file since the caller looked. Anything else is put back.
@@ -212,26 +231,11 @@ fn unlink_checked(parent: &Dir, name: &CStr, ino: u64) -> io::Result<()> {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let aside = CString::new(format!(".storage-removing-{}-{n}", std::process::id())).map_err(|_| invalid())?;
-    let rename = |from: &CStr, to: &CStr| {
-        // SAFETY (both calls): `parent` is open and both names are NUL-terminated.
-        let renamed =
-            check(unsafe { libc::renameatx_np(parent.0, from.as_ptr(), parent.0, to.as_ptr(), libc::RENAME_EXCL) });
-        // Never replaces anything, except that exFAT can't promise that in one step, so there the
-        // name is looked up first. Setting aside uses a name nothing else would, so only putting a
-        // file back could ever meet one created in that instant.
-        match renamed {
-            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => match stat_at(parent, to) {
-                Ok(_) => Err(io::Error::from(io::ErrorKind::AlreadyExists)),
-                Err(_) => check(unsafe { libc::renameat(parent.0, from.as_ptr(), parent.0, to.as_ptr()) }),
-            },
-            other => other,
-        }
-    };
-    rename(name, &aside)?;
+    rename_new_at(parent.0, name, &aside)?;
     let st = stat_at(parent, &aside)?;
     if st.st_ino != ino {
-        return match rename(&aside, name) {
-            Ok(_) => Err(replaced()),
+        return match rename_new_at(parent.0, &aside, name) {
+            Ok(()) => Err(replaced()),
             Err(_) => Err(io::Error::other(format!(
                 "was replaced since the scan, and the new file is now called {}",
                 aside.to_string_lossy()

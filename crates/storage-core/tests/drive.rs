@@ -175,6 +175,36 @@ fn an_exfat_drive_is_scanned_and_cleared() {
 }
 
 #[test]
+fn exfat_leaves_a_file_in_place_when_it_cannot_be_set_aside_safely() {
+    let d = Drive::new("aside", "ExFAT");
+    d.file("cache/item", 42);
+    let path = d.root.join("cache/item");
+    let before = fs::read_dir(d.root.join("cache")).unwrap().count();
+    let seen = fs::metadata(&path).unwrap();
+    let err = storage_core::remove::remove_under(&d.root, &path, Some((seen.dev(), seen.ino()))).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    assert_eq!(fs::read(path).unwrap(), [0xAB; 42]);
+    assert_eq!(fs::read_dir(d.root.join("cache")).unwrap().count(), before);
+}
+
+#[test]
+fn exfat_leaves_transcripts_in_place_when_they_cannot_be_gathered_safely() {
+    let d = Drive::new("gather", "ExFAT");
+    d.big("projects/app/session.jsonl");
+    d.file("projects/app/memory/MEMORY.md", 42);
+    fs::create_dir(d.home().join(".claude")).unwrap();
+    symlink(d.root.join("projects"), d.home().join(".claude/projects")).unwrap();
+    let r = d.scan();
+    let entry = d.entry(&r, "agentlogs", "projects/app");
+    let before = fs::read_dir(d.root.join("projects")).unwrap().count();
+    let err = clean::clean_with(&d.home(), entry, &|_| panic!("nothing may be trashed")).unwrap_err();
+    assert!(err.contains("overwrite"), "{err}");
+    assert_eq!(fs::metadata(d.root.join("projects/app/session.jsonl")).unwrap().len(), 1_200_000);
+    assert_eq!(fs::read(d.root.join("projects/app/memory/MEMORY.md")).unwrap(), [0xAB; 42]);
+    assert_eq!(fs::read_dir(d.root.join("projects")).unwrap().count(), before, "no holding folder left behind");
+}
+
+#[test]
 fn a_drive_that_was_unplugged_or_swapped_is_left_alone() {
     let mut d = Drive::new("swap", "APFS");
     d.file("app/package.json", 2);
